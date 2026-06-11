@@ -731,7 +731,7 @@ describe("createAuthrim", () => {
       }
     });
 
-    it("should allow explicit cookie fallback OAuth callback without browser DPoP storage", async () => {
+    it("should reject cookie fallback OAuth callback instead of exchanging browser tokens", async () => {
       const originalIndexedDB = globalThis.indexedDB;
       Object.defineProperty(globalThis, "indexedDB", {
         value: undefined,
@@ -750,8 +750,10 @@ describe("createAuthrim", () => {
           "https://app.example.com/callback?code=auth-code&state=state",
         );
 
-        expect(result.error).toBeNull();
-        expect(result.data?.accessToken).toBe("mock-access-token");
+        expect(result.data).toBeNull();
+        expect(result.error?.message).toContain(
+          "profile='cookie' does not exchange OAuth codes",
+        );
       } finally {
         Object.defineProperty(globalThis, "indexedDB", {
           value: originalIndexedDB,

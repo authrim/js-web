@@ -851,6 +851,7 @@ async function createOAuthNamespace(
   }
 
   // Create core OAuth client
+  const resolvedProfile = resolveWebSdkProfile(config);
   const browserPublicClientMode = resolveBrowserPublicClientMode(config);
   const useDPoPTokenRequests = shouldUseDPoPTokenRequests(config);
   const coreClient = await createAuthrimClient({
@@ -913,6 +914,9 @@ async function createOAuthNamespace(
 
     async handleCallback(url: string) {
       try {
+        if (resolvedProfile === "cookie") {
+          throw cookieProfileTokenExchangeError();
+        }
         await ensureBrowserDPoPPreflight(
           crypto,
           browserPublicClientMode,
@@ -936,6 +940,9 @@ async function createOAuthNamespace(
     silentAuth: {
       async check(options) {
         try {
+          if (resolvedProfile === "cookie") {
+            throw cookieProfileTokenExchangeError();
+          }
           await ensureBrowserDPoPPreflight(
             crypto,
             browserPublicClientMode,
@@ -993,6 +1000,9 @@ async function createOAuthNamespace(
     popup: {
       async login(options) {
         try {
+          if (resolvedProfile === "cookie") {
+            throw cookieProfileTokenExchangeError();
+          }
           await ensureBrowserDPoPPreflight(
             crypto,
             browserPublicClientMode,
@@ -1195,6 +1205,9 @@ async function createOAuthNamespace(
       const code = params.get("code");
       if (code) {
         try {
+          if (resolvedProfile === "cookie") {
+            throw cookieProfileTokenExchangeError();
+          }
           await ensureBrowserDPoPPreflight(
             crypto,
             browserPublicClientMode,
@@ -1226,6 +1239,13 @@ async function createOAuthNamespace(
 }
 
 type ResolvedWebSdkProfile = Exclude<WebSdkProfile, "auto">;
+
+function cookieProfileTokenExchangeError(): AuthrimError {
+  return new AuthrimError(
+    "configuration_error",
+    "profile='cookie' does not exchange OAuth codes for browser token material. Use the hosted cookie-session finalize path, or set profile='token' for DPoP-bound browser tokens.",
+  );
+}
 
 function isStateChangingMethod(method?: string): boolean {
   const normalized = (method ?? "GET").toUpperCase();

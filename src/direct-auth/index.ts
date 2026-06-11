@@ -12,6 +12,7 @@ import type {
   SocialAuth,
   SessionAuth,
 } from "@authrim/core";
+import { DPoPManager } from "@authrim/core";
 
 import { PasskeyAuthImpl } from "./passkey.js";
 import { EmailCodeAuthImpl } from "./email-code.js";
@@ -140,6 +141,7 @@ export function createDirectAuthClient(
     clientId: config.clientId,
     tenantId: config.tenantId,
   });
+  const dpopManager = new DPoPManager(crypto, { algorithm: "ES256" });
   const storage = createBrowserStorage(config.storage);
 
   // Create session manager first (needed for token exchange)
@@ -149,6 +151,20 @@ export function createDirectAuthClient(
     http,
     tokenStorage:
       config.storage?.storage === "sessionStorage" ? "sessionStorage" : "memory",
+    tokenRequestDPoP: {
+      required: true,
+      async generateProof(nonce?: string) {
+        await dpopManager.initialize();
+        return dpopManager.generateProof(
+          "POST",
+          `${config.issuer.replace(/\/$/, "")}/token`,
+          { nonce },
+        );
+      },
+      handleNonce(nonce: string) {
+        dpopManager.handleNonceResponse(nonce);
+      },
+    },
   });
 
   // Token exchange callback
