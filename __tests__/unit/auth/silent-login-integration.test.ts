@@ -147,7 +147,7 @@ describe("Silent Login Integration Tests", () => {
       );
 
       const state = redirectUrl.searchParams.get("state");
-      expect(state).toBe("silent-state-123");
+      expect(state).toBe("mock-state");
       expect(JSON.parse(mockStorage[`authrim:silent_login:${state}`])).toEqual({
         t: "sl",
         lr: "r",

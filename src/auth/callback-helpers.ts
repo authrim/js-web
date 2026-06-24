@@ -55,7 +55,7 @@ export function handleSilentCallback(): void {
  *
  * P0: redirect_uri は固定のまま、window.name から attemptId と parentOrigin を取得
  * P0: expectedMode='popup' を指定して silent との取り違えを防止
- * P0: origin 整合性チェック（opener が同一 origin なら読める）
+ * P0: origin 整合性チェック（callback origin と opener origin の両方を検証）
  */
 export function handlePopupCallback(): void {
   const originalWindowName = window.name;
@@ -69,18 +69,30 @@ export function handlePopupCallback(): void {
     return;
   }
 
+  // P0: window.name は opener に制御され、ナビゲーション後も残るため信用しない。
+  // callback ページ自身の origin と一致する場合だけ parentOrigin として使う。
+  if (meta.parentOrigin !== window.location.origin) {
+    console.error("[Authrim] parentOrigin mismatch with callback origin");
+    clearWindowName();
+    window.close();
+    return;
+  }
+
   if (window.opener) {
-    // P0: origin 整合性チェック（opener が同一 origin なら読める）
+    // P0: origin 整合性チェック。opener origin を検証できない場合は fail closed。
     try {
       const openerOrigin = (window.opener as Window)?.location?.origin;
-      if (openerOrigin && openerOrigin !== meta.parentOrigin) {
+      if (openerOrigin !== meta.parentOrigin) {
         console.error("[Authrim] parentOrigin mismatch with opener origin");
         clearWindowName();
         window.close();
         return;
       }
     } catch {
-      // cross-origin opener は読めないが、targetOrigin がブロックするので"安全に失敗"
+      console.error("[Authrim] Unable to verify opener origin");
+      clearWindowName();
+      window.close();
+      return;
     }
 
     window.opener.postMessage(

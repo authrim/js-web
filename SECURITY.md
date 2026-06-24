@@ -273,8 +273,12 @@ When using OAuth features, callback pages must be properly secured:
 
 ```html
 <script>
-  // Validate opener origin before postMessage
-  if (meta?.parentOrigin && meta?.attemptId && window.opener) {
+  // Validate callback and opener origins before postMessage
+  if (
+    meta?.parentOrigin === window.location.origin &&
+    meta?.attemptId &&
+    window.opener?.location?.origin === meta.parentOrigin
+  ) {
     window.opener.postMessage({
       type: 'authrim:popup-callback',
       // ...

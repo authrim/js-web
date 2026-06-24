@@ -227,7 +227,7 @@ export class HandoffAuthImpl {
     // Validate state from handoff-specific namespace
     const savedState = sessionStorage.getItem(HANDOFF_STORAGE_KEYS.STATE);
 
-    if (savedState && savedState !== state) {
+    if (!savedState || savedState !== state) {
       this.diagnosticLogger?.logAuthDecision({
         decision: "deny",
         reason: "state_mismatch",

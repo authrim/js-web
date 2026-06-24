@@ -7,6 +7,7 @@ export interface TenantDiscoveryClientOptions {
   baseUrl?: string;
   endpoint?: string;
   http?: BrowserHttpClient;
+  trustedLoginOrigins?: string[];
 }
 
 export interface TenantDiscoveryInput {
@@ -66,17 +67,20 @@ export class TenantDiscoveryClient {
   private readonly http: BrowserHttpClient;
   private readonly baseUrl?: string;
   private readonly endpoint: string;
+  private readonly trustedLoginOrigins: string[];
 
   constructor(options: TenantDiscoveryClientOptions = {}) {
     this.http = options.http ?? new BrowserHttpClient();
     this.baseUrl = options.baseUrl ? normalizeBaseUrl(options.baseUrl) : undefined;
     this.endpoint = options.endpoint ?? "/api/auth/discovery";
+    this.trustedLoginOrigins = (options.trustedLoginOrigins ?? []).map(normalizeOrigin);
   }
 
   async discover(input: TenantDiscoveryInput): Promise<TenantDiscoveryResult> {
     const request = buildDiscoveryRequest(input);
+    const endpoint = this.resolveEndpoint(input.currentHost);
     const response = await this.http.fetch<RawDiscoveryResponse>(
-      this.resolveEndpoint(input.currentHost),
+      endpoint,
       {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -86,7 +90,10 @@ export class TenantDiscoveryClient {
     if (!response.ok) {
       throw new AuthrimError("discovery_error", `Tenant discovery failed: ${response.status}`);
     }
-    return normalizeDiscoveryResponse(response.data);
+    return normalizeDiscoveryResponse(
+      response.data,
+      new Set([normalizeOrigin(endpoint), ...this.trustedLoginOrigins]),
+    );
   }
 
   private resolveEndpoint(currentHost?: string): string {
@@ -113,13 +120,22 @@ export function buildDiscoveryRequest(input: TenantDiscoveryInput): {
   throw new AuthrimError("configuration_error", "Tenant discovery input is required");
 }
 
-function normalizeDiscoveryResponse(response: RawDiscoveryResponse): TenantDiscoveryResult {
+function normalizeDiscoveryResponse(
+  response: RawDiscoveryResponse,
+  trustedLoginOrigins: Set<string>,
+): TenantDiscoveryResult {
   const raw = response as Record<string, unknown>;
   if (response.result === "resolved" && response.candidate) {
-    return { status: "resolved", tenant: normalizeCandidate(response.candidate), raw };
+    return { status: "resolved", tenant: normalizeCandidate(response.candidate, trustedLoginOrigins), raw };
   }
   if (response.result === "multiple" && response.candidates) {
-    return { status: "multiple", tenants: response.candidates.map(normalizeCandidate), raw };
+    return {
+      status: "multiple",
+      tenants: response.candidates.map((candidate) =>
+        normalizeCandidate(candidate, trustedLoginOrigins),
+      ),
+      raw,
+    };
   }
   if (response.result === "manual_required") {
     return {
@@ -135,12 +151,16 @@ function normalizeDiscoveryResponse(response: RawDiscoveryResponse): TenantDisco
   throw new AuthrimError("discovery_error", "Unexpected tenant discovery response");
 }
 
-function normalizeCandidate(candidate: RawDiscoveryCandidate): DiscoveredTenant {
+function normalizeCandidate(
+  candidate: RawDiscoveryCandidate,
+  trustedLoginOrigins: Set<string>,
+): DiscoveredTenant {
+  const loginUrl = validateLoginUrl(candidate.login_url, trustedLoginOrigins);
   return {
     tenantId: candidate.tenant_id,
     tenantCode: candidate.tenant_code,
-    issuer: inferIssuerFromLoginUrl(candidate.login_url),
-    loginUrl: candidate.login_url,
+    issuer: inferIssuerFromLoginUrl(loginUrl),
+    loginUrl,
     displayName: candidate.display_name,
     logoUrl: candidate.logo_url,
     source: candidate.source,
@@ -150,6 +170,48 @@ function normalizeCandidate(candidate: RawDiscoveryCandidate): DiscoveredTenant 
 
 function normalizeBaseUrl(value: string): string {
   return (/^https?:\/\//i.test(value) ? value : `https://${value}`).replace(/\/+$/, "");
+}
+
+function normalizeOrigin(value: string): string {
+  return new URL(value).origin;
+}
+
+function validateLoginUrl(
+  loginUrl: string,
+  trustedLoginOrigins: Set<string>,
+): string {
+  let url: URL;
+  try {
+    url = new URL(loginUrl);
+  } catch {
+    throw new AuthrimError(
+      "discovery_error",
+      "Invalid tenant discovery login URL",
+    );
+  }
+
+  if (url.protocol !== "https:" && !isLocalHttpOrigin(url)) {
+    throw new AuthrimError(
+      "discovery_error",
+      "Invalid tenant discovery login URL protocol",
+    );
+  }
+
+  if (!trustedLoginOrigins.has(url.origin)) {
+    throw new AuthrimError(
+      "discovery_error",
+      "Tenant discovery login URL has untrusted origin",
+    );
+  }
+
+  return url.toString();
+}
+
+function isLocalHttpOrigin(url: URL): boolean {
+  return (
+    url.protocol === "http:" &&
+    (url.hostname === "localhost" || url.hostname === "127.0.0.1")
+  );
 }
 
 function inferIssuerFromLoginUrl(loginUrl: string): string {

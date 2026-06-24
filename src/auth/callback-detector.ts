@@ -399,6 +399,12 @@ export function cleanCallbackUrl(url?: string): string {
       "error_description",
       "error_uri",
       "session_state",
+      "access_token",
+      "id_token",
+      "refresh_token",
+      "token_type",
+      "expires_in",
+      "scope",
     ];
     for (const param of callbackParams) {
       parsedUrl.searchParams.delete(param);

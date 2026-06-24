@@ -143,4 +143,15 @@ describe('HandoffAuthImpl', () => {
     expect(init?.headers).toMatchObject({ DPoP: 'dpop-proof' });
     expect(sessionStorageMock.removeItem).toHaveBeenCalledWith(HANDOFF_STORAGE_KEYS.STATE);
   });
+
+  it('verifyAndSave rejects when no handoff state was initiated', async () => {
+    await expect(
+      createHandoff().verifyAndSave('handoff-token', 'state-123'),
+    ).rejects.toMatchObject({
+      code: 'state_mismatch',
+    });
+
+    expect(http.fetch).not.toHaveBeenCalled();
+    expect(saveAccessToken).not.toHaveBeenCalled();
+  });
 });

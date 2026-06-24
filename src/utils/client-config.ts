@@ -44,6 +44,7 @@ export async function fetchClientConfig(
       headers: {
         Accept: "application/json",
       },
+      credentials: "omit",
       // Use cache to avoid unnecessary requests
       cache: "default",
     });

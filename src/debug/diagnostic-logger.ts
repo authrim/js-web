@@ -135,9 +135,6 @@ export interface DiagnosticLoggerOptions {
   /** Client ID for authentication */
   clientId?: string;
 
-  /** Client secret for authentication (confidential clients only) */
-  clientSecret?: string;
-
   /** Batch size for sending logs (default: 50) */
   batchSize?: number;
 
@@ -161,7 +158,6 @@ export class DiagnosticLogger implements IDiagnosticLogger {
   private sendToServer: boolean;
   private serverUrl?: string;
   private clientId?: string;
-  private clientSecret?: string;
   private batchSize: number;
   private flushIntervalMs: number;
 
@@ -181,7 +177,6 @@ export class DiagnosticLogger implements IDiagnosticLogger {
     this.sendToServer = options.sendToServer ?? false;
     this.serverUrl = options.serverUrl;
     this.clientId = options.clientId;
-    this.clientSecret = options.clientSecret;
     this.batchSize = options.batchSize ?? 50;
     this.flushIntervalMs = options.flushIntervalMs ?? 5000;
 
@@ -460,7 +455,6 @@ export class DiagnosticLogger implements IDiagnosticLogger {
           body: JSON.stringify({
             logs: logsToSend,
             client_id: this.clientId,
-            client_secret: this.clientSecret,
           }),
         },
       );
@@ -509,7 +503,6 @@ export class DiagnosticLogger implements IDiagnosticLogger {
       const payload = JSON.stringify({
         logs: logsToSend,
         client_id: this.clientId,
-        client_secret: this.clientSecret,
       });
 
       // Use sendBeacon for reliable sending during page unload

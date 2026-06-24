@@ -1057,21 +1057,8 @@ async function createOAuthNamespace(
         throw new Error("returnTo must be same origin");
       }
 
-      // 1. Generate state
-      const state = window.crypto.randomUUID();
-
-      // 2. Save silent login state data
-      const stateData: SilentLoginStateData = {
-        t: "sl",
-        lr: onLoginRequired === "login" ? "l" : "r",
-        rt: returnTo,
-      };
-      sessionStorage.setItem(
-        `authrim:silent_login:${state}`,
-        JSON.stringify(stateData),
-      );
-
-      // 3. Build authorization URL with handoff=true
+      // 1. Build authorization URL with handoff=true.
+      // The OAuth state must remain the core client's transaction state.
       const result = await coreClient.buildAuthorizationUrl({
         redirectUri:
           config.silentLoginRedirectUri ??
@@ -1080,13 +1067,26 @@ async function createOAuthNamespace(
         prompt: "none",
         exposeState: true,
       });
+      if (!result.state) {
+        throw new Error("OAuth state was not generated");
+      }
 
       // Add handoff=true parameter for Session Token Handoff SSO
       const url = new URL(result.url);
       url.searchParams.set("handoff", "true");
-      url.searchParams.set("state", state);
 
-      // 4. Redirect to authorization endpoint
+      // 2. Save silent login state data keyed by the OAuth transaction state.
+      const stateData: SilentLoginStateData = {
+        t: "sl",
+        lr: onLoginRequired === "login" ? "l" : "r",
+        rt: returnTo,
+      };
+      sessionStorage.setItem(
+        `authrim:silent_login:${result.state}`,
+        JSON.stringify(stateData),
+      );
+
+      // 3. Redirect to authorization endpoint
       window.location.href = url.toString();
       throw new Error("unreachable");
     },

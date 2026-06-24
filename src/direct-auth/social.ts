@@ -273,7 +273,7 @@ export class SocialAuthImpl implements SocialAuth {
     // Check for authorization code
     if (!code) {
       this.logDeny("social_callback_invalid", {
-        url: window.location.href,
+        hasCallbackParams: window.location.search.length > 0,
       });
       await this.clearStoredState();
       return {
@@ -294,7 +294,7 @@ export class SocialAuthImpl implements SocialAuth {
     const codeVerifier = await this.storage.get(STORAGE_KEYS.CODE_VERIFIER);
     if (!codeVerifier) {
       this.logDeny("social_callback_missing_verifier", {
-        url: window.location.href,
+        hasCode: true,
       });
       await this.clearStoredState();
       return {
@@ -314,7 +314,7 @@ export class SocialAuthImpl implements SocialAuth {
     const providerId = await this.storage.get(STORAGE_KEYS.PROVIDER);
     if (!providerId) {
       this.logDeny("social_callback_missing_provider", {
-        url: window.location.href,
+        hasCode: true,
       });
       await this.clearStoredState();
       return {
