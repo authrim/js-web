@@ -24,7 +24,10 @@ export const createShortcuts = {
   /**
    * Create signIn shortcuts
    */
-  signIn(passkey: PasskeyNamespace, social: SocialNamespace): SignInShortcuts {
+  signIn(
+    passkey: PasskeyNamespace,
+    social: SocialNamespace,
+  ): Omit<SignInShortcuts, "redirect"> {
     return {
       passkey: (opts) => passkey.login(opts),
       social: (provider, opts) => social.loginWithPopup(provider, opts),

@@ -42,6 +42,8 @@ const createMockHttp = (): HttpClient => ({
 
 const createMockSession = (overrides?: Partial<Session>): Session => ({
   id: "session-123",
+  userId: "user-123",
+  createdAt: new Date().toISOString(),
   expiresAt: new Date(Date.now() + 3600000).toISOString(), // 1 hour from now
   ...overrides,
 });
@@ -621,9 +623,15 @@ describe("SessionAuthImpl", () => {
 
       expect(localStorageMock.setItem).not.toHaveBeenCalled();
       expect(sessionStorageMock.setItem).not.toHaveBeenCalled();
-      expect(JSON.stringify(logger.logAuthDecision.mock.calls)).not.toContain("access-token-secret");
-      expect(JSON.stringify(logger.logAuthDecision.mock.calls)).not.toContain("refresh-token-secret");
-      expect(JSON.stringify(logger.logAuthDecision.mock.calls)).not.toContain("id-token-secret");
+      expect(JSON.stringify(logger.logAuthDecision.mock.calls)).not.toContain(
+        "access-token-secret",
+      );
+      expect(JSON.stringify(logger.logAuthDecision.mock.calls)).not.toContain(
+        "refresh-token-secret",
+      );
+      expect(JSON.stringify(logger.logAuthDecision.mock.calls)).not.toContain(
+        "id-token-secret",
+      );
     });
 
     it("should keep refresh tokens memory-only by default and refresh the access token", async () => {
@@ -667,9 +675,9 @@ describe("SessionAuthImpl", () => {
           body: expect.stringContaining("grant_type=refresh_token"),
         }),
       );
-      expect(String(vi.mocked(mockHttp.fetch).mock.calls[1][1]?.body)).toContain(
-        "refresh_token=refresh-token-1",
-      );
+      expect(
+        String(vi.mocked(mockHttp.fetch).mock.calls[1][1]?.body),
+      ).toContain("refresh_token=refresh-token-1");
     });
 
     it("should retry refresh token DPoP nonce challenges once", async () => {
@@ -720,14 +728,20 @@ describe("SessionAuthImpl", () => {
           },
         });
 
-      await dpopSession.exchangeToken("auth-code-123", "code-verifier-123", true);
+      await dpopSession.exchangeToken(
+        "auth-code-123",
+        "code-verifier-123",
+        true,
+      );
       const refreshed = await dpopSession.refreshAccessToken();
 
       expect(refreshed).toBe("access-token-2");
       expect(dpop.handleNonce).toHaveBeenCalledWith("refresh-nonce");
-      expect(vi.mocked(mockHttp.fetch).mock.calls[2][1]?.headers).toMatchObject({
-        DPoP: "proof-refresh-2",
-      });
+      expect(vi.mocked(mockHttp.fetch).mock.calls[2][1]?.headers).toMatchObject(
+        {
+          DPoP: "proof-refresh-2",
+        },
+      );
     });
 
     it("should clear token state on refresh token reuse detection", async () => {
@@ -763,7 +777,7 @@ describe("SessionAuthImpl", () => {
       expect(session.getToken()).toBeNull();
     });
 
-    it("should include resource when refresh token request is specified", async () => {
+    it("should request offline access without changing the target resource", async () => {
       const mockResponse: HttpResponse<{
         access_token: string;
         token_type: "Bearer";
@@ -786,7 +800,7 @@ describe("SessionAuthImpl", () => {
       expect(mockHttp.fetch).toHaveBeenCalledWith(
         expect.any(String),
         expect.objectContaining({
-          body: expect.stringContaining("resource=test-client-id"),
+          body: expect.stringContaining("scope=openid+profile+offline_access"),
         }),
       );
     });
@@ -826,7 +840,10 @@ describe("SessionAuthImpl", () => {
           },
         } as HttpResponse);
 
-      const result = await dpopSession.exchangeToken("auth-code-123", "code-verifier-123");
+      const result = await dpopSession.exchangeToken(
+        "auth-code-123",
+        "code-verifier-123",
+      );
 
       expect(result.tokens?.access_token).toBe("new-access-token");
       expect(dpop.handleNonce).toHaveBeenCalledWith("nonce-1");

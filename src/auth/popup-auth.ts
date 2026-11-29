@@ -62,7 +62,10 @@ export class PopupAuth {
   /** P1: エントリの TTL（ms）- デフォルトタイムアウトより長め */
   private static readonly ATTEMPT_STATE_TTL_MS = 600000; // 10分
 
-  constructor(private readonly client: AuthrimClient) {}
+  constructor(
+    private readonly client: AuthrimClient,
+    private readonly captureAuthentication?: () => () => void,
+  ) {}
 
   /**
    * P0/P1: attemptState の上限を超えたら古い/期限切れを優先削除
@@ -94,6 +97,7 @@ export class PopupAuth {
    * @throws AuthrimError if popup is blocked, closed, or authentication fails
    */
   async login(options?: PopupAuthOptions): Promise<TokenSet> {
+    const assertCurrent = this.captureAuthentication?.() ?? (() => {});
     const width = options?.width ?? 500;
     const height = options?.height ?? 600;
     const left = window.screenX + (window.innerWidth - width) / 2;
@@ -114,15 +118,16 @@ export class PopupAuth {
     const redirectUri =
       options?.redirectUri ?? `${window.location.origin}/popup-callback`;
 
-    const { url } = await this.client.buildAuthorizationUrl({
+    const { url, state } = await this.client.buildAuthorizationUrl({
       ...options,
       redirectUri,
+      exposeState: true,
     });
 
     // P0: URL から state を抽出し、attemptId とマッピング（インスタンス内部のみ）
     // P1: TTL 対応で createdAt を記録
     const authUrl = new URL(url);
-    const expectedState = authUrl.searchParams.get("state");
+    const expectedState = state ?? authUrl.searchParams.get("state");
     if (expectedState) {
       this.attemptState.set(attemptId, {
         state: expectedState,
@@ -130,6 +135,7 @@ export class PopupAuth {
       });
     }
 
+    assertCurrent();
     return new Promise((resolve, reject) => {
       const popup = window.open(
         url,
@@ -165,6 +171,7 @@ export class PopupAuth {
                 ...options,
                 redirectUri: fallbackUri,
               });
+            assertCurrent();
             window.location.href = redirectUrl;
           })();
           // This promise will never resolve as we're redirecting
@@ -221,7 +228,10 @@ export class PopupAuth {
               "https://dummy.local",
             );
             const receivedState = callbackUrlObj.searchParams.get("state");
-            if (receivedState !== storedState) {
+            if (
+              !callbackUrlObj.searchParams.has("response") &&
+              receivedState !== storedState
+            ) {
               cleanup();
               reject(
                 new AuthrimError("state_mismatch", "State parameter mismatch"),
@@ -274,7 +284,12 @@ export class PopupAuth {
         }
 
         try {
-          const tokens = await this.client.handleCallback(event.data.url);
+          assertCurrent();
+          const tokens = await this.client.handleCallback(
+            event.data.url,
+            storedState,
+          );
+          assertCurrent();
           resolve(tokens);
         } catch (error) {
           reject(error);

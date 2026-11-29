@@ -1,6 +1,11 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { SocialAuthImpl } from '../../../src/direct-auth/social.js';
-import type { CryptoProvider, AuthrimStorage, Session, User } from '@authrim/core';
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { SocialAuthImpl } from "../../../src/direct-auth/social.js";
+import type {
+  CryptoProvider,
+  AuthrimStorage,
+  Session,
+  User,
+} from "@authrim/core";
 
 // Mock implementations
 const createMockCrypto = (): CryptoProvider => ({
@@ -29,11 +34,11 @@ const createMockStorage = (): AuthrimStorage => {
 
 const createMockExchangeToken = () =>
   vi.fn().mockResolvedValue({
-    session: { id: 'session-123', expiresAt: Date.now() + 3600000 } as Session,
-    user: { id: 'user-123', email: 'test@example.com' } as User,
+    session: { id: "session-123", expiresAt: Date.now() + 3600000 } as Session,
+    user: { id: "user-123", email: "test@example.com" } as User,
   });
 
-describe('SocialAuthImpl', () => {
+describe("SocialAuthImpl", () => {
   let social: SocialAuthImpl;
   let mockCrypto: CryptoProvider;
   let mockStorage: AuthrimStorage;
@@ -58,13 +63,13 @@ describe('SocialAuthImpl', () => {
     originalHistory = window.history;
 
     // Mock window.screen
-    Object.defineProperty(window, 'screen', {
+    Object.defineProperty(window, "screen", {
       value: { width: 1920, height: 1080 },
       writable: true,
     });
 
     // Mock window.history
-    Object.defineProperty(window, 'history', {
+    Object.defineProperty(window, "history", {
       value: { replaceState: vi.fn() },
       writable: true,
     });
@@ -73,8 +78,8 @@ describe('SocialAuthImpl', () => {
     window.open = vi.fn();
 
     social = new SocialAuthImpl({
-      issuer: 'https://auth.example.com',
-      clientId: 'test-client-id',
+      issuer: "https://auth.example.com",
+      clientId: "test-client-id",
       crypto: mockCrypto,
       storage: mockStorage,
       exchangeToken: mockExchangeToken,
@@ -86,39 +91,52 @@ describe('SocialAuthImpl', () => {
     vi.clearAllMocks();
 
     // Restore originals
-    Object.defineProperty(window, 'location', {
+    Object.defineProperty(window, "location", {
       value: originalLocation,
       writable: true,
     });
     window.open = originalOpen;
-    Object.defineProperty(window, 'screen', {
+    Object.defineProperty(window, "screen", {
       value: originalScreen,
       writable: true,
     });
-    Object.defineProperty(window, 'history', {
+    Object.defineProperty(window, "history", {
       value: originalHistory,
       writable: true,
     });
   });
 
-  describe('getSupportedProviders', () => {
-    it('should return list of supported providers', () => {
+  it.each([{ state: "custom" }, { scopes: ["email"] }])(
+    "rejects unsupported Social overrides instead of silently dropping them: %s",
+    async (options) => {
+      await expect(
+        social.loginWithPopup("google", options),
+      ).rejects.toMatchObject({ code: "configuration_error" });
+      await expect(
+        social.loginWithRedirect("google", options),
+      ).rejects.toMatchObject({ code: "configuration_error" });
+      expect(window.open).not.toHaveBeenCalled();
+    },
+  );
+
+  describe("getSupportedProviders", () => {
+    it("should return list of supported providers", () => {
       const providers = social.getSupportedProviders();
 
-      expect(providers).toContain('google');
-      expect(providers).toContain('github');
-      expect(providers).toContain('apple');
-      expect(providers).toContain('microsoft');
-      expect(providers).toContain('facebook');
+      expect(providers).toContain("google");
+      expect(providers).toContain("github");
+      expect(providers).toContain("apple");
+      expect(providers).toContain("microsoft");
+      expect(providers).toContain("facebook");
     });
   });
 
-  describe('hasCallbackParams', () => {
-    it('should return true when code param is present', () => {
-      Object.defineProperty(window, 'location', {
+  describe("hasCallbackParams", () => {
+    it("should return true when code param is present", () => {
+      Object.defineProperty(window, "location", {
         value: {
           ...window.location,
-          search: '?code=abc123',
+          search: "?code=abc123",
         },
         writable: true,
       });
@@ -126,11 +144,11 @@ describe('SocialAuthImpl', () => {
       expect(social.hasCallbackParams()).toBe(true);
     });
 
-    it('should return true when error param is present', () => {
-      Object.defineProperty(window, 'location', {
+    it("should return true when error param is present", () => {
+      Object.defineProperty(window, "location", {
         value: {
           ...window.location,
-          search: '?error=access_denied',
+          search: "?error=access_denied",
         },
         writable: true,
       });
@@ -138,11 +156,11 @@ describe('SocialAuthImpl', () => {
       expect(social.hasCallbackParams()).toBe(true);
     });
 
-    it('should return false when no callback params', () => {
-      Object.defineProperty(window, 'location', {
+    it("should return false when no callback params", () => {
+      Object.defineProperty(window, "location", {
         value: {
           ...window.location,
-          search: '',
+          search: "",
         },
         writable: true,
       });
@@ -151,18 +169,18 @@ describe('SocialAuthImpl', () => {
     });
   });
 
-  describe('loginWithPopup', () => {
-    it('should return error when popup is blocked', async () => {
+  describe("loginWithPopup", () => {
+    it("should return error when popup is blocked", async () => {
       vi.mocked(window.open).mockReturnValue(null);
 
-      const result = await social.loginWithPopup('google');
+      const result = await social.loginWithPopup("google");
 
       expect(result.success).toBe(false);
-      expect(result.error?.error).toBe('popup_blocked');
-      expect(result.error?.code).toBe('AR004001');
+      expect(result.error?.error).toBe("popup_blocked");
+      expect(result.error?.code).toBe("AR004001");
     });
 
-    it('should open popup with correct URL', async () => {
+    it("should open popup with correct URL", async () => {
       const mockPopup = {
         closed: false,
         close: vi.fn(),
@@ -170,21 +188,23 @@ describe('SocialAuthImpl', () => {
       vi.mocked(window.open).mockReturnValue(mockPopup as unknown as Window);
 
       // Start the login but don't await yet
-      const promise = social.loginWithPopup('google');
+      const promise = social.loginWithPopup("google");
 
       // Wait for async PKCE generation
       await vi.advanceTimersByTimeAsync(50);
 
       expect(window.open).toHaveBeenCalledWith(
-        expect.stringContaining('https://auth.example.com/auth/external/google/start'),
-        'authrim_social_popup',
-        expect.any(String)
+        expect.stringContaining(
+          "https://auth.example.com/auth/external/google/start",
+        ),
+        "authrim_social_popup",
+        expect.any(String),
       );
 
       // Verify URL contains expected parameters
       const callArgs = vi.mocked(window.open).mock.calls[0];
       const url = callArgs[0] as string;
-      expect(url).toContain('redirect_uri=');
+      expect(url).toContain("redirect_uri=");
 
       // Close popup to end the test
       mockPopup.closed = true;
@@ -192,32 +212,32 @@ describe('SocialAuthImpl', () => {
 
       const result = await promise;
       expect(result.success).toBe(false);
-      expect(result.error?.error).toBe('popup_closed');
+      expect(result.error?.error).toBe("popup_closed");
     });
 
-    it('should store state and code verifier', async () => {
+    it("should store state and code verifier", async () => {
       const mockPopup = {
         closed: false,
         close: vi.fn(),
       };
       vi.mocked(window.open).mockReturnValue(mockPopup as unknown as Window);
 
-      const promise = social.loginWithPopup('github');
+      const promise = social.loginWithPopup("github");
 
       // Wait for async PKCE generation and storage
       await vi.advanceTimersByTimeAsync(50);
 
       expect(mockStorage.set).toHaveBeenCalledWith(
-        'authrim:direct:social:state',
-        expect.any(String)
+        "authrim:direct:social:state",
+        expect.any(String),
       );
       expect(mockStorage.set).toHaveBeenCalledWith(
-        'authrim:direct:social:code_verifier',
-        expect.any(String)
+        "authrim:direct:social:code_verifier",
+        expect.any(String),
       );
       expect(mockStorage.set).toHaveBeenCalledWith(
-        'authrim:direct:social:provider',
-        'github'
+        "authrim:direct:social:provider",
+        "github",
       );
 
       // Close popup to end the test
@@ -226,14 +246,14 @@ describe('SocialAuthImpl', () => {
       await promise;
     });
 
-    it('should return popup_closed error when popup is closed', async () => {
+    it("should return popup_closed error when popup is closed", async () => {
       const mockPopup = {
         closed: false,
         close: vi.fn(),
       };
       vi.mocked(window.open).mockReturnValue(mockPopup as unknown as Window);
 
-      const promise = social.loginWithPopup('google');
+      const promise = social.loginWithPopup("google");
 
       // Wait for async PKCE generation
       await vi.advanceTimersByTimeAsync(50);
@@ -245,19 +265,19 @@ describe('SocialAuthImpl', () => {
       const result = await promise;
 
       expect(result.success).toBe(false);
-      expect(result.error?.error).toBe('popup_closed');
-      expect(result.error?.code).toBe('AR004002');
+      expect(result.error?.error).toBe("popup_closed");
+      expect(result.error?.code).toBe("AR004002");
     });
 
-    it('should include login_hint in URL', async () => {
+    it("should include login_hint in URL", async () => {
       const mockPopup = {
         closed: false,
         close: vi.fn(),
       };
       vi.mocked(window.open).mockReturnValue(mockPopup as unknown as Window);
 
-      const promise = social.loginWithPopup('google', {
-        loginHint: 'user@example.com',
+      const promise = social.loginWithPopup("google", {
+        loginHint: "user@example.com",
       });
 
       // Wait for async PKCE generation
@@ -265,7 +285,7 @@ describe('SocialAuthImpl', () => {
 
       const callArgs = vi.mocked(window.open).mock.calls[0];
       const url = callArgs[0] as string;
-      expect(url).toContain('login_hint=user%40example.com');
+      expect(url).toContain("login_hint=user%40example.com");
 
       // Close popup to end the test
       mockPopup.closed = true;
@@ -274,15 +294,15 @@ describe('SocialAuthImpl', () => {
     });
   });
 
-  describe('loginWithRedirect', () => {
+  describe("loginWithRedirect", () => {
     let mockLocation: { href: string; origin: string; search: string };
 
     beforeEach(() => {
       // Create a mock location object that captures href assignments
       mockLocation = {
-        href: 'http://localhost:3000/',
-        origin: 'http://localhost:3000',
-        search: '',
+        href: "http://localhost:3000/",
+        origin: "http://localhost:3000",
+        search: "",
       };
 
       // Delete and redefine window.location to make it writable
@@ -291,49 +311,57 @@ describe('SocialAuthImpl', () => {
       window.location = mockLocation as unknown as Location;
     });
 
-    it('should redirect to External IdP start URL', async () => {
-      await social.loginWithRedirect('google');
+    it("should redirect to External IdP start URL", async () => {
+      await social.loginWithRedirect("google");
 
-      expect(mockLocation.href).toContain('https://auth.example.com/auth/external/google/start');
-      expect(mockLocation.href).toContain('redirect_uri=');
+      expect(mockLocation.href).toContain(
+        "https://auth.example.com/auth/external/google/start",
+      );
+      expect(mockLocation.href).toContain("redirect_uri=");
     });
 
-    it('should store state for later verification', async () => {
-      await social.loginWithRedirect('github');
+    it("should store state for later verification", async () => {
+      await social.loginWithRedirect("github");
 
       expect(mockStorage.set).toHaveBeenCalledWith(
-        'authrim:direct:social:state',
-        expect.any(String)
+        "authrim:direct:social:state",
+        expect.any(String),
       );
       expect(mockStorage.set).toHaveBeenCalledWith(
-        'authrim:direct:social:code_verifier',
-        expect.any(String)
+        "authrim:direct:social:code_verifier",
+        expect.any(String),
       );
       expect(mockStorage.set).toHaveBeenCalledWith(
-        'authrim:direct:social:provider',
-        'github'
+        "authrim:direct:social:provider",
+        "github",
       );
       expect(mockStorage.set).toHaveBeenCalledWith(
-        'authrim:direct:social:redirect_uri',
-        expect.any(String)
+        "authrim:direct:social:redirect_uri",
+        expect.any(String),
       );
     });
 
-    it('should use custom redirect URI when provided', async () => {
-      await social.loginWithRedirect('google', {
-        redirectUri: 'https://myapp.com/callback',
+    it("should use custom redirect URI when provided", async () => {
+      await social.loginWithRedirect("google", {
+        redirectUri: "https://myapp.com/callback",
       });
 
-      expect(mockLocation.href).toContain('redirect_uri=https%3A%2F%2Fmyapp.com%2Fcallback');
+      expect(mockLocation.href).toContain(
+        "redirect_uri=https%3A%2F%2Fmyapp.com%2Fcallback",
+      );
     });
   });
 
-  describe('handleCallback', () => {
-    it('should return error when error param is present', async () => {
-      Object.defineProperty(window, 'location', {
+  describe("handleCallback", () => {
+    beforeEach(async () => {
+      await mockStorage.set("authrim:direct:social:state", "test-state");
+    });
+    it("should return error when error param is present", async () => {
+      Object.defineProperty(window, "location", {
         value: {
           ...window.location,
-          search: '?error=access_denied&error_description=User+cancelled',
+          search:
+            "?error=access_denied&error_description=User+cancelled&state=test-state",
         },
         writable: true,
       });
@@ -341,15 +369,15 @@ describe('SocialAuthImpl', () => {
       const result = await social.handleCallback();
 
       expect(result.success).toBe(false);
-      expect(result.error?.error).toBe('access_denied');
-      expect(result.error?.error_description).toBe('User cancelled');
+      expect(result.error?.error).toBe("access_denied");
+      expect(result.error?.error_description).toBe("User cancelled");
     });
 
-    it('should return error when code param is missing', async () => {
-      Object.defineProperty(window, 'location', {
+    it("should return error when code param is missing", async () => {
+      Object.defineProperty(window, "location", {
         value: {
           ...window.location,
-          search: '', // No params
+          search: "?state=test-state", // Bound callback without a code
         },
         writable: true,
       });
@@ -357,20 +385,23 @@ describe('SocialAuthImpl', () => {
       const result = await social.handleCallback();
 
       expect(result.success).toBe(false);
-      expect(result.error?.error).toBe('invalid_response');
-      expect(result.error?.code).toBe('AR004004');
+      expect(result.error?.error).toBe("invalid_response");
+      expect(result.error?.code).toBe("AR004004");
     });
 
-    it('should successfully handle External IdP callback', async () => {
+    it("should successfully handle External IdP callback", async () => {
       // Store code_verifier first
-      await mockStorage.set('authrim:direct:social:code_verifier', 'test-verifier');
-      await mockStorage.set('authrim:direct:social:provider', 'google');
+      await mockStorage.set(
+        "authrim:direct:social:code_verifier",
+        "test-verifier",
+      );
+      await mockStorage.set("authrim:direct:social:provider", "google");
 
-      Object.defineProperty(window, 'location', {
+      Object.defineProperty(window, "location", {
         value: {
-          origin: 'http://localhost:3000',
-          href: 'https://example.com/callback?code=test-code',
-          search: '?code=test-code',
+          origin: "http://localhost:3000",
+          href: "https://example.com/callback?code=test-code",
+          search: "?code=test-code&state=test-state",
         },
         writable: true,
       });
@@ -381,22 +412,25 @@ describe('SocialAuthImpl', () => {
       expect(result.session).toBeDefined();
       expect(result.user).toBeDefined();
       expect(mockExchangeToken).toHaveBeenCalledWith(
-        'test-code',
-        'test-verifier',
-        'google',
+        "test-code",
+        "test-verifier",
+        "google",
       );
     });
 
-    it('should clear URL params after callback', async () => {
+    it("should clear URL params after callback", async () => {
       // Store code_verifier first
-      await mockStorage.set('authrim:direct:social:code_verifier', 'test-verifier');
-      await mockStorage.set('authrim:direct:social:provider', 'google');
+      await mockStorage.set(
+        "authrim:direct:social:code_verifier",
+        "test-verifier",
+      );
+      await mockStorage.set("authrim:direct:social:provider", "google");
 
-      Object.defineProperty(window, 'location', {
+      Object.defineProperty(window, "location", {
         value: {
-          origin: 'http://localhost:3000',
-          href: 'https://example.com/callback?code=test-code',
-          search: '?code=test-code',
+          origin: "http://localhost:3000",
+          href: "https://example.com/callback?code=test-code",
+          search: "?code=test-code&state=test-state",
         },
         writable: true,
       });
@@ -407,25 +441,42 @@ describe('SocialAuthImpl', () => {
     });
   });
 
-  describe('popup message handling', () => {
-    it('should ignore messages from different origins', async () => {
+  it.each([
+    "?code=a&state=expected&state=other",
+    "?code=a&handoff_token=b&state=expected",
+  ])("rejects ambiguous callbacks: %s", async (search) => {
+    await mockStorage.set("authrim:direct:social:state", "expected");
+    Object.defineProperty(window, "location", {
+      value: { ...window.location, search },
+      writable: true,
+    });
+    await expect(social.handleCallback()).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+    expect(mockExchangeToken).not.toHaveBeenCalled();
+  });
+
+  describe("popup message handling", () => {
+    it("should ignore messages from different origins", async () => {
       const mockPopup = {
         closed: false,
         close: vi.fn(),
       };
       vi.mocked(window.open).mockReturnValue(mockPopup as unknown as Window);
 
-      const promise = social.loginWithPopup('google');
+      const promise = social.loginWithPopup("google");
 
       // Wait for async PKCE generation
       await vi.advanceTimersByTimeAsync(50);
 
       // Simulate message from different origin
-      const event = new MessageEvent('message', {
-        origin: 'https://evil.com',
+      const event = new MessageEvent("message", {
+        source: mockPopup as unknown as Window,
+        origin: "https://evil.com",
         data: {
-          type: 'authrim:social:callback',
-          external_auth: 'success',
+          type: "authrim:social:callback",
+          state: await mockStorage.get("authrim:direct:social:state"),
+          external_auth: "success",
         },
       });
       window.dispatchEvent(event);
@@ -436,27 +487,28 @@ describe('SocialAuthImpl', () => {
 
       const result = await promise;
       expect(result.success).toBe(false);
-      expect(result.error?.error).toBe('popup_closed');
+      expect(result.error?.error).toBe("popup_closed");
     });
 
-    it('should ignore messages with wrong type', async () => {
+    it("should ignore messages with wrong type", async () => {
       const mockPopup = {
         closed: false,
         close: vi.fn(),
       };
       vi.mocked(window.open).mockReturnValue(mockPopup as unknown as Window);
 
-      const promise = social.loginWithPopup('google');
+      const promise = social.loginWithPopup("google");
 
       // Wait for async PKCE generation
       await vi.advanceTimersByTimeAsync(50);
 
       // Simulate message with wrong type
-      const event = new MessageEvent('message', {
-        origin: 'http://localhost:3000',
+      const event = new MessageEvent("message", {
+        source: mockPopup as unknown as Window,
+        origin: "http://localhost:3000",
         data: {
-          type: 'wrong-type',
-          external_auth: 'success',
+          type: "wrong-type",
+          external_auth: "success",
         },
       });
       window.dispatchEvent(event);
@@ -467,10 +519,10 @@ describe('SocialAuthImpl', () => {
 
       const result = await promise;
       expect(result.success).toBe(false);
-      expect(result.error?.error).toBe('popup_closed');
+      expect(result.error?.error).toBe("popup_closed");
     });
 
-    it('should handle successful popup callback', async () => {
+    it("should handle successful popup callback", async () => {
       // Use real timers for this test to properly handle async message handler
       vi.useRealTimers();
 
@@ -480,23 +532,25 @@ describe('SocialAuthImpl', () => {
       };
       vi.mocked(window.open).mockReturnValue(mockPopup as unknown as Window);
 
-      const promise = social.loginWithPopup('google');
+      const promise = social.loginWithPopup("google");
 
       // Wait for state to be stored
-      await new Promise(resolve => setTimeout(resolve, 10));
+      await new Promise((resolve) => setTimeout(resolve, 10));
 
       // Simulate successful callback message with authorization code
-      const event = new MessageEvent('message', {
-        origin: 'http://localhost:3000',
+      const event = new MessageEvent("message", {
+        source: mockPopup as unknown as Window,
+        origin: "http://localhost:3000",
         data: {
-          type: 'authrim:social:callback',
-          code: 'test-auth-code',
+          type: "authrim:social:callback",
+          state: await mockStorage.get("authrim:direct:social:state"),
+          code: "test-auth-code",
         },
       });
       window.dispatchEvent(event);
 
       // Wait for async event handler to complete
-      await new Promise(resolve => setTimeout(resolve, 10));
+      await new Promise((resolve) => setTimeout(resolve, 10));
 
       const result = await promise;
 
@@ -504,16 +558,16 @@ describe('SocialAuthImpl', () => {
       expect(result.session).toBeDefined();
       expect(result.user).toBeDefined();
       expect(mockExchangeToken).toHaveBeenCalledWith(
-        'test-auth-code',
+        "test-auth-code",
         expect.any(String),
-        'google',
+        "google",
       );
 
       // Restore fake timers for other tests
       vi.useFakeTimers();
     });
 
-    it('should handle popup callback with error', async () => {
+    it("should handle popup callback with error", async () => {
       // Use real timers for this test to properly handle async message handler
       vi.useRealTimers();
 
@@ -523,35 +577,37 @@ describe('SocialAuthImpl', () => {
       };
       vi.mocked(window.open).mockReturnValue(mockPopup as unknown as Window);
 
-      const promise = social.loginWithPopup('google');
+      const promise = social.loginWithPopup("google");
 
       // Wait for async PKCE generation
-      await new Promise(resolve => setTimeout(resolve, 10));
+      await new Promise((resolve) => setTimeout(resolve, 10));
 
       // Simulate error callback message
-      const event = new MessageEvent('message', {
-        origin: 'http://localhost:3000',
+      const event = new MessageEvent("message", {
+        source: mockPopup as unknown as Window,
+        origin: "http://localhost:3000",
         data: {
-          type: 'authrim:social:callback',
-          error: 'access_denied',
-          error_description: 'User denied access',
+          type: "authrim:social:callback",
+          state: await mockStorage.get("authrim:direct:social:state"),
+          error: "access_denied",
+          error_description: "User denied access",
         },
       });
       window.dispatchEvent(event);
 
       // Wait for async event handler to complete
-      await new Promise(resolve => setTimeout(resolve, 10));
+      await new Promise((resolve) => setTimeout(resolve, 10));
 
       const result = await promise;
 
       expect(result.success).toBe(false);
-      expect(result.error?.error).toBe('access_denied');
+      expect(result.error?.error).toBe("access_denied");
 
       // Restore fake timers for other tests
       vi.useFakeTimers();
     });
 
-    it('should handle popup callback with missing code', async () => {
+    it("should handle popup callback with missing code", async () => {
       // Use real timers for this test to properly handle async message handler
       vi.useRealTimers();
 
@@ -561,28 +617,30 @@ describe('SocialAuthImpl', () => {
       };
       vi.mocked(window.open).mockReturnValue(mockPopup as unknown as Window);
 
-      const promise = social.loginWithPopup('google');
+      const promise = social.loginWithPopup("google");
 
       // Wait for state to be stored
-      await new Promise(resolve => setTimeout(resolve, 10));
+      await new Promise((resolve) => setTimeout(resolve, 10));
 
       // Simulate callback without code
-      const event = new MessageEvent('message', {
-        origin: 'http://localhost:3000',
+      const event = new MessageEvent("message", {
+        source: mockPopup as unknown as Window,
+        origin: "http://localhost:3000",
         data: {
-          type: 'authrim:social:callback',
+          type: "authrim:social:callback",
+          state: await mockStorage.get("authrim:direct:social:state"),
         },
       });
       window.dispatchEvent(event);
 
       // Wait for async event handler to complete
-      await new Promise(resolve => setTimeout(resolve, 10));
+      await new Promise((resolve) => setTimeout(resolve, 10));
 
       const result = await promise;
 
       expect(result.success).toBe(false);
-      expect(result.error?.error).toBe('invalid_response');
-      expect(result.error?.code).toBe('AR004004');
+      expect(result.error?.error).toBe("invalid_response");
+      expect(result.error?.code).toBe("AR004004");
 
       // Restore fake timers for other tests
       vi.useFakeTimers();

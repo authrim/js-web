@@ -81,8 +81,13 @@ export class HandoffAuthImpl {
   constructor(
     private readonly issuer: string,
     private readonly clientId: string,
-    private readonly http: BrowserHttpClient,
-    private readonly saveAccessToken: (accessToken: string) => void,
+    private readonly http: Pick<BrowserHttpClient, "fetch">,
+    private readonly saveAccessToken: (
+      accessToken: string,
+    ) => void | Promise<void>,
+    private readonly saveTokenResponse?: (
+      response: HandoffVerifyResponse,
+    ) => Promise<void>,
   ) {}
 
   setDiagnosticLogger(logger: IDiagnosticLogger | null | undefined): void {
@@ -115,7 +120,9 @@ export class HandoffAuthImpl {
     if (options.include === "session,user") {
       verifyUrl.searchParams.set("include", "session,user");
     }
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
     if (options.dpopProof) {
       headers.DPoP = options.dpopProof;
     }
@@ -177,6 +184,7 @@ export class HandoffAuthImpl {
     handoffToken: string,
     state: string,
     options: HandoffVerifyOptions = {},
+    assertCurrent: () => void = () => {},
   ): Promise<{ session: Session; user: User; expiresAt: Date }> {
     // Step 1: Verify token (includes state validation)
     const tokenData = await this.verify(handoffToken, state, {
@@ -191,9 +199,12 @@ export class HandoffAuthImpl {
       );
     }
 
+    assertCurrent();
     // Step 2: Save access token using the configured session storage policy.
-    this.saveAccessToken(tokenData.access_token);
+    if (this.saveTokenResponse) await this.saveTokenResponse(tokenData);
+    else await this.saveAccessToken(tokenData.access_token);
 
+    assertCurrent();
     // Step 3: Cleanup handoff-specific storage
     this.cleanupHandoffStorage();
 
@@ -251,6 +262,5 @@ export class HandoffAuthImpl {
     Object.values(HANDOFF_STORAGE_KEYS).forEach((key) => {
       sessionStorage.removeItem(key);
     });
-
   }
 }

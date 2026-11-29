@@ -63,7 +63,7 @@ export interface BrowserEmailCodeAuth extends EmailCodeAuth {
   /** Get remaining time for pending verification (in seconds) */
   getRemainingTime(email: string): number;
   /** Clear pending verification state */
-  clearPendingVerification(email: string): void;
+  clearPendingVerification(email: string): Promise<void>;
 }
 
 /**
@@ -150,7 +150,9 @@ export function createDirectAuthClient(
     clientId: config.clientId,
     http,
     tokenStorage:
-      config.storage?.storage === "sessionStorage" ? "sessionStorage" : "memory",
+      config.storage?.storage === "sessionStorage"
+        ? "sessionStorage"
+        : "memory",
     tokenRequestDPoP: {
       required: true,
       async generateProof(nonce?: string) {
@@ -187,7 +189,7 @@ export function createDirectAuthClient(
     clientId: config.clientId,
     http,
     crypto,
-    exchangeToken,
+    exchangeToken: (artifact, verifier) => exchangeToken(artifact, verifier),
   });
 
   const emailCodeAuth = new EmailCodeAuthImpl({
@@ -195,7 +197,7 @@ export function createDirectAuthClient(
     clientId: config.clientId,
     http,
     crypto,
-    exchangeToken,
+    exchangeToken: (artifact, verifier) => exchangeToken(artifact, verifier),
   });
 
   const socialAuth = new SocialAuthImpl({

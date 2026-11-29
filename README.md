@@ -5,6 +5,26 @@ Browser SDK for [Authrim](https://github.com/sgrastar/authrim) - a modern, devel
 [![npm version](https://img.shields.io/npm/v/@authrim/web.svg)](https://www.npmjs.com/package/@authrim/web)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
+## Web 0.2
+
+See [the migration guide](./MIGRATION.md) for changed result types and cookie/FAPI integration requirements. Direct Auth, OAuth, and handoff now share session/token state. PKCE and DPoP are automatic in browser token mode, and server-required PAR is selected automatically.
+
+```ts
+const auth = await createAuthrim({
+  issuer: "https://auth.example.com",
+  clientId: "web-app",
+  redirectUri: `${location.origin}/callback`,
+  resource: "https://api.example.com",
+});
+await auth.signIn.redirect();
+// On the callback page:
+const { data, error } = await auth.handleCallback();
+```
+
+`auth.authorization.get()`, `check()`, and `checkBatch()` provide scoped authorization snapshots and unified RBAC/ABAC/ReBAC checks. The service remains responsible for validating the access token/DPoP and enforcing its decision.
+
+Direct Auth also reads the service's published Flow contract. `auth.flow.start()` lets a custom UI inspect the current step, and `get()`, `submit()`, `back()`, and `cancel()` keep the server-bound interaction. Disallowed methods are refused before authentication; Direct Auth does not fall back when Runtime Flow is disabled or unconfigured. See [service Flow requirements](./MIGRATION.md#service-flow-contracts), including the managed-session requirement for consent/profile steps.
+
 ## Overview
 
 `@authrim/web` is a browser-specific authentication SDK that provides:
@@ -47,55 +67,44 @@ The UMD build includes `@authrim/core` bundled, so no additional scripts are nee
   // Global variable: AuthrimWeb
   (async () => {
     const auth = await AuthrimWeb.createAuthrim({
-      issuer: 'https://auth.example.com',
-      clientId: 'your-client-id',
+      issuer: "https://auth.example.com",
+      clientId: "your-client-id",
     });
 
-    document.getElementById('login').onclick = async () => {
+    document.getElementById("login").onclick = async () => {
       const { data, error } = await auth.passkey.login();
       if (error) {
         alert(error.message);
         return;
       }
-      console.log('Logged in:', data.user);
+      console.log("Logged in:", data.user);
     };
   })();
 </script>
 ```
 
-### ES Modules (CDN)
-
-```html
-<script type="module">
-  import { createAuthrim } from 'https://unpkg.com/@authrim/web/dist/index.js';
-
-  const auth = await createAuthrim({
-    issuer: 'https://auth.example.com',
-    clientId: 'your-client-id',
-  });
-</script>
-```
+For ESM, use a bundler that resolves the `@authrim/core` dependency. For a plain script tag, use the self-contained UMD build above.
 
 ## Quick Start
 
 ### Basic Usage (Direct Auth)
 
 ```typescript
-import { createAuthrim } from '@authrim/web';
+import { createAuthrim } from "@authrim/web";
 
 const auth = await createAuthrim({
-  issuer: 'https://auth.example.com',
-  clientId: 'your-client-id',
-  profile: 'token',
+  issuer: "https://auth.example.com",
+  clientId: "your-client-id",
+  profile: "token",
 });
 
 // Passkey login
 const { data, error } = await auth.passkey.login();
 if (error) {
-  console.error('Login failed:', error.message);
+  console.error("Login failed:", error.message);
   return;
 }
-console.log('Welcome!', data.user.email);
+console.log("Welcome!", data.user.email);
 
 // Sign out
 await auth.signOut();
@@ -105,18 +114,17 @@ await auth.signOut();
 
 ```typescript
 const auth = await createAuthrim({
-  issuer: 'https://auth.example.com',
-  clientId: 'your-client-id',
-  enableOAuth: true, // Enable OAuth namespace
+  issuer: "https://auth.example.com",
+  clientId: "your-client-id",
 });
 
 // OAuth popup login
 const { data, error } = await auth.oauth.popup.login({
-  scopes: ['openid', 'profile', 'email'],
+  scopes: ["openid", "profile", "email"],
 });
 
 if (data) {
-  console.log('Access Token:', data.accessToken);
+  console.log("Access Token:", data.accessToken);
 }
 ```
 
@@ -124,29 +132,29 @@ if (data) {
 
 ## Feature List
 
-| Category | Feature | Description |
-|----------|---------|-------------|
-| **Direct Auth** | | |
-| | Passkey (WebAuthn) | Login, SignUp, Register |
-| | Passkey Conditional UI | Autofill integration |
-| | Email Code (OTP) | Send and verify codes |
-| | Social Login | Popup and redirect flows |
-| **OAuth/OIDC** | | |
-| | Authorization Code + PKCE | Standard secure flow |
-| | Silent Auth | Top-level `prompt=none` SSO with optional iframe compatibility support |
-| | Popup Auth | Popup window flow |
-| | Redirect Auth | Full page redirect flow |
-| **Session Management** | | |
-| | CheckSessionIframeManager | postMessage-based session check |
-| | SessionMonitor | Periodic session polling with events |
-| | FrontChannelLogoutHandler | Handle logout requests from OP |
-| **Device Flow** | | |
-| | DeviceFlowUI | Events, countdown, QR code helpers |
-| | formatUserCode | Format user code for display |
-| | getDeviceFlowQRCodeUrl | Get URL for QR code |
-| **Utilities** | | |
-| | Event System | Auth lifecycle events |
-| | Response Pattern | Unified `{ data, error }` format |
+| Category               | Feature                   | Description                                                            |
+| ---------------------- | ------------------------- | ---------------------------------------------------------------------- |
+| **Direct Auth**        |                           |                                                                        |
+|                        | Passkey (WebAuthn)        | Login, SignUp, Register                                                |
+|                        | Passkey Conditional UI    | Autofill integration                                                   |
+|                        | Email Code (OTP)          | Send and verify codes                                                  |
+|                        | Social Login              | Popup and redirect flows                                               |
+| **OAuth/OIDC**         |                           |                                                                        |
+|                        | Authorization Code + PKCE | Standard secure flow                                                   |
+|                        | Silent Auth               | Top-level `prompt=none` SSO with optional iframe compatibility support |
+|                        | Popup Auth                | Popup window flow                                                      |
+|                        | Redirect Auth             | Full page redirect flow                                                |
+| **Session Management** |                           |                                                                        |
+|                        | CheckSessionIframeManager | postMessage-based session check                                        |
+|                        | SessionMonitor            | Periodic session polling with events                                   |
+|                        | FrontChannelLogoutHandler | Handle logout requests from OP                                         |
+| **Device Flow**        |                           |                                                                        |
+|                        | DeviceFlowUI              | Events, countdown, QR code helpers                                     |
+|                        | formatUserCode            | Format user code for display                                           |
+|                        | getDeviceFlowQRCodeUrl    | Get URL for QR code                                                    |
+| **Utilities**          |                           |                                                                        |
+|                        | Event System              | Auth lifecycle events                                                  |
+|                        | Response Pattern          | Unified `{ data, error }` format                                       |
 
 ---
 
@@ -155,7 +163,11 @@ if (data) {
 `@authrim/web` uses `@authrim/core` internally. For advanced use cases, you can import from both:
 
 ```typescript
-import { createAuthrim, SessionMonitor, FrontChannelLogoutHandler } from '@authrim/web';
+import {
+  createAuthrim,
+  SessionMonitor,
+  FrontChannelLogoutHandler,
+} from "@authrim/web";
 import {
   // JWT Utilities
   decodeJwt,
@@ -182,12 +194,12 @@ import {
   type TokenSet,
   type OIDCDiscoveryDocument,
   type UserInfo,
-} from '@authrim/core';
+} from "@authrim/core";
 
 // Use web SDK for browser auth
 const auth = await createAuthrim({
-  issuer: 'https://auth.example.com',
-  clientId: 'your-client-id',
+  issuer: "https://auth.example.com",
+  clientId: "your-client-id",
 });
 
 // Use core utilities
@@ -197,13 +209,13 @@ const isExpired = isJwtExpired(accessToken);
 
 ### When to use @authrim/core directly
 
-| Use Case | Package |
-|----------|---------|
-| Browser SPA/PWA | `@authrim/web` |
-| Server-side Node.js | `@authrim/core` with custom providers |
-| Cloudflare Workers | `@authrim/core` with Workers providers |
-| Custom platforms | `@authrim/core` with your own providers |
-| Utility functions only | `@authrim/core` |
+| Use Case               | Package                                 |
+| ---------------------- | --------------------------------------- |
+| Browser SPA/PWA        | `@authrim/web`                          |
+| Server-side Node.js    | `@authrim/core` with custom providers   |
+| Cloudflare Workers     | `@authrim/core` with Workers providers  |
+| Custom platforms       | `@authrim/core` with your own providers |
+| Utility functions only | `@authrim/core`                         |
 
 ---
 
@@ -217,17 +229,28 @@ interface AuthrimConfig {
   issuer: string;
   /** OAuth client ID */
   clientId: string;
-  /** Enable OAuth/OIDC features (default: false) */
+  /** Defaults for OAuth and Direct Auth requests. */
+  redirectUri?: string;
+  scopes?: string[];
+  resource?: string | string[];
+  audience?: string;
+  /** Additional origins allowed to receive authenticated requests. */
+  allowedOrigins?: string[];
+  /** Check API audience; defaults to issuer. */
+  checkResource?: string;
+  /** FAPI requires cookie mode and a confidential backend. */
+  security?: "standard" | "fapi2" | "fapi2-message-signing";
+  /** Deprecated; OAuth is always available. */
   enableOAuth?: boolean;
   /** Browser session profile. Use 'token' for API-oriented browser apps and 'cookie' for BFF/token-handler integrations. */
-  profile?: 'auto' | 'cookie' | 'token';
+  profile?: "auto" | "cookie" | "token";
   /** Browser public token mode. Custom browser token clients default to strict DPoP. */
-  browserPublicClientMode?: 'strict' | 'cookie_fallback' | 'legacy';
+  browserPublicClientMode?: "strict" | "cookie_fallback" | "legacy";
   /** Browser refresh token policy. Defaults to disabled; dpop_bound requires explicit opt-in. */
-  browserRefreshTokenPolicy?: 'disabled' | 'dpop_bound';
+  browserRefreshTokenPolicy?: "disabled" | "dpop_bound";
   /** Storage configuration */
   storage?: {
-    type?: 'localStorage' | 'sessionStorage' | 'memory';
+    storage?: "localStorage" | "sessionStorage" | "memory";
     prefix?: string;
   };
 }
@@ -243,13 +266,15 @@ const { data, error } = await auth.passkey.login();
 
 // Login with conditional UI (autofill)
 if (await auth.passkey.isConditionalUIAvailable()) {
-  const { data, error } = await auth.passkey.login({ mediation: 'conditional' });
+  const { data, error } = await auth.passkey.login({
+    mediation: "conditional",
+  });
 }
 
 // Sign up with passkey
 const { data, error } = await auth.passkey.signUp({
-  email: 'user@example.com',
-  displayName: 'John Doe',
+  email: "user@example.com",
+  displayName: "John Doe",
 });
 
 // Register new passkey (user must be logged in)
@@ -269,48 +294,53 @@ auth.passkey.cancelConditionalUI();
 
 ```typescript
 // Send verification code
-const { data, error } = await auth.emailCode.send('user@example.com', {
-  type: 'login', // 'login' | 'signup' | 'verification'
+const { data, error } = await auth.emailCode.send("user@example.com", {
+  type: "login", // 'login' | 'signup'
 });
 
 if (data) {
-  console.log('Code sent! Expires in', data.expiresIn, 'seconds');
+  console.log("Code sent! Expires in", data.expiresIn, "seconds");
 }
 
 // Verify code and authenticate
-const { data, error } = await auth.emailCode.verify('user@example.com', '123456');
+const { data, error } = await auth.emailCode.verify(
+  "user@example.com",
+  "123456",
+);
 
 // Check pending verification
-const hasPending = auth.emailCode.hasPendingVerification('user@example.com');
-const remainingTime = auth.emailCode.getRemainingTime('user@example.com');
+const hasPending = auth.emailCode.hasPendingVerification("user@example.com");
+const remainingTime = auth.emailCode.getRemainingTime("user@example.com");
 
 // Clear pending state
-auth.emailCode.clearPendingVerification('user@example.com');
+auth.emailCode.clearPendingVerification("user@example.com");
 ```
 
 ---
 
 ### Social Login
 
+Popup and redirect exchange failures keep the server error code, HTTP status, and retryability in `error`. Use `error.status` and `error.retryable` to distinguish a policy denial from a temporary outage.
+
 ```typescript
 // Popup login (stays on current page)
-const { data, error } = await auth.social.loginWithPopup('google');
+const { data, error } = await auth.social.loginWithPopup("google");
 
-if (error && error.error === 'popup_blocked') {
+if (error && error.error === "popup_blocked") {
   // Fall back to redirect
-  await auth.social.loginWithRedirect('google');
+  await auth.social.loginWithRedirect("google");
 }
 
 // Redirect login
-await auth.social.loginWithRedirect('github', {
-  redirectUri: 'https://app.example.com/callback',
+await auth.social.loginWithRedirect("github", {
+  redirectUri: "https://app.example.com/callback",
 });
 
 // Handle callback (on callback page)
 if (auth.social.hasCallbackParams()) {
   const { data, error } = await auth.social.handleCallback();
   if (data) {
-    router.navigate('/dashboard');
+    router.navigate("/dashboard");
   }
 }
 
@@ -327,18 +357,18 @@ const providers = auth.social.getSupportedProviders();
 // Get current session
 const { data } = await auth.session.get();
 if (data) {
-  console.log('User:', data.user);
-  console.log('Session expires:', data.session.expiresAt);
+  console.log("User:", data.user);
+  console.log("Session expires:", data.session.expiresAt);
 }
 
 // Validate session with server
-const isValid = await auth.session.validate();
+const { data: isValid, error: validationError } = await auth.session.validate();
 
 // Refresh session
-const session = await auth.session.refresh();
+const { data: session, error: refreshError } = await auth.session.refresh();
 
 // Check authentication status
-const isAuth = await auth.session.isAuthenticated();
+const { data: isAuth, error: authError } = await auth.session.isAuthenticated();
 
 // Clear cache
 auth.session.clearCache();
@@ -347,24 +377,23 @@ auth.session.clearCache();
 await auth.signOut();
 
 // Sign out with redirect
-await auth.signOut({ redirectUri: 'https://example.com' });
+await auth.signOut({ redirectUri: "https://example.com" });
 ```
 
 ---
 
-### OAuth Namespace (when enableOAuth: true)
+### OAuth Namespace
 
 ```typescript
 const auth = await createAuthrim({
-  issuer: 'https://auth.example.com',
-  clientId: 'your-client-id',
-  enableOAuth: true,
+  issuer: "https://auth.example.com",
+  clientId: "your-client-id",
 });
 
 // Build authorization URL manually
 const { url, state, nonce } = await auth.oauth.buildAuthorizationUrl({
-  redirectUri: 'https://app.example.com/callback',
-  scopes: ['openid', 'profile', 'email'],
+  redirectUri: "https://app.example.com/callback",
+  scopes: ["openid", "profile", "email"],
 });
 
 // Handle callback
@@ -373,12 +402,12 @@ const { data, error } = await auth.oauth.handleCallback(window.location.href);
 // Silent SSO uses top-level prompt=none navigation by default.
 await auth.oauth.trySilentLogin({
   returnTo: window.location.href,
-  onLoginRequired: 'return',
+  onLoginRequired: "return",
 });
 
 // Popup login
 const { data, error } = await auth.oauth.popup.login({
-  scopes: ['openid', 'profile'],
+  scopes: ["openid", "profile"],
   popupFeatures: { width: 500, height: 600 },
 });
 ```
@@ -392,22 +421,21 @@ iframe ベースの silent auth は Cookie がブロックされる環境では�
 
 ```typescript
 const auth = await createAuthrim({
-  issuer: 'https://auth.example.com',
-  clientId: 'your-client-id',
-  enableOAuth: true,
+  issuer: "https://auth.example.com",
+  clientId: "your-client-id",
 });
 
 // 1. トップページで SSO 試行（初回のみ）
 if (!(await auth.session.isAuthenticated())) {
-  const ssoAttempted = sessionStorage.getItem('sso_attempted');
+  const ssoAttempted = sessionStorage.getItem("sso_attempted");
   if (!ssoAttempted) {
-    sessionStorage.setItem('sso_attempted', 'true');
+    sessionStorage.setItem("sso_attempted", "true");
 
     // トップレベル遷移で IdP へ prompt=none リダイレクト
     // - IdP にセッションあり → SSO 成功 → コールバック → 元のページへ
     // - IdP にセッションなし → sso_error=login_required で戻る
     await auth.oauth.trySilentLogin({
-      onLoginRequired: 'return',  // 未ログインなら元のページへ戻る
+      onLoginRequired: "return", // 未ログインなら元のページへ戻る
       returnTo: window.location.href,
     });
     return; // リダイレクトするのでここには到達しない
@@ -423,15 +451,14 @@ if (!(await auth.session.isAuthenticated())) {
 ```typescript
 // callback.html または callback.ts
 const auth = await createAuthrim({
-  issuer: 'https://auth.example.com',
-  clientId: 'your-client-id',
-  enableOAuth: true,
+  issuer: "https://auth.example.com",
+  clientId: "your-client-id",
 });
 
 // Silent Login のコールバック処理（重要！）
 const result = await auth.oauth.handleSilentCallback();
 
-if (result.status === 'error' && result.error === 'not_silent_login') {
+if (result.status === "error" && result.error === "not_silent_login") {
   // Silent Login ではない → 通常の OAuth コールバック処理へ
   if (auth.social.hasCallbackParams()) {
     const { data, error } = await auth.social.handleCallback();
@@ -442,19 +469,19 @@ if (result.status === 'error' && result.error === 'not_silent_login') {
 
 **TrySilentLoginOptions:**
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
+| Option            | Type                  | Default    | Description                      |
+| ----------------- | --------------------- | ---------- | -------------------------------- |
 | `onLoginRequired` | `'return' \| 'login'` | `'return'` | IdP にセッションがない場合の動作 |
-| `returnTo` | `string` | 現在のURL | 成功時・return時の戻り先URL |
-| `scope` | `string` | - | 追加の OAuth スコープ |
+| `returnTo`        | `string`              | 現在のURL  | 成功時・return時の戻り先URL      |
+| `scope`           | `string`              | -          | 追加の OAuth スコープ            |
 
 **SilentLoginResult:**
 
-| Status | Description |
-|--------|-------------|
-| `success` | SSO 成功、セッション確立済み |
-| `login_required` | IdP にセッションなし（return 選択時） |
-| `error` | その他のエラー（error, errorDescription を参照） |
+| Status           | Description                                      |
+| ---------------- | ------------------------------------------------ |
+| `success`        | SSO 成功、セッション確立済み                     |
+| `login_required` | IdP にセッションなし（return 選択時）            |
+| `error`          | その他のエラー（error, errorDescription を参照） |
 
 > ⚠️ **重要**: `handleSilentCallback()` を呼ばないと Silent SSO が正しく動作しません。
 
@@ -465,12 +492,12 @@ if (result.status === 'error' && result.error === 'not_silent_login') {
 Manages OP's check_session_iframe for session state monitoring per OIDC Session Management 1.0.
 
 ```typescript
-import { CheckSessionIframeManager } from '@authrim/web';
+import { CheckSessionIframeManager } from "@authrim/web";
 
 const manager = new CheckSessionIframeManager({
-  checkSessionIframeUrl: 'https://auth.example.com/connect/checksession',
-  clientId: 'your-client-id',
-  opOrigin: 'https://auth.example.com',
+  checkSessionIframeUrl: "https://auth.example.com/connect/checksession",
+  clientId: "your-client-id",
+  opOrigin: "https://auth.example.com",
   timeout: 5000, // optional, default: 5000ms
 });
 
@@ -481,15 +508,15 @@ await manager.initialize();
 const result = await manager.checkSession(sessionState);
 
 switch (result.response) {
-  case 'changed':
+  case "changed":
     // Session has changed, re-authenticate
     await performSilentAuth();
     break;
-  case 'unchanged':
+  case "unchanged":
     // Session is still valid
     break;
-  case 'error':
-    console.error('Check failed:', result.error);
+  case "error":
+    console.error("Check failed:", result.error);
     break;
 }
 
@@ -504,33 +531,33 @@ manager.destroy();
 Automatically monitors session state with periodic polling.
 
 ```typescript
-import { SessionMonitor } from '@authrim/web';
+import { SessionMonitor } from "@authrim/web";
 
 const monitor = new SessionMonitor({
-  checkSessionIframeUrl: 'https://auth.example.com/connect/checksession',
-  clientId: 'your-client-id',
-  opOrigin: 'https://auth.example.com',
-  pollInterval: 2000,  // optional, default: 2000ms
-  maxErrors: 3,        // optional, default: 3
+  checkSessionIframeUrl: "https://auth.example.com/connect/checksession",
+  clientId: "your-client-id",
+  opOrigin: "https://auth.example.com",
+  pollInterval: 2000, // optional, default: 2000ms
+  maxErrors: 3, // optional, default: 3
 });
 
 // Subscribe to events
 const unsubscribe = monitor.on((event) => {
   switch (event.type) {
-    case 'session:changed':
-      console.log('Session changed! Re-authenticating...');
+    case "session:changed":
+      console.log("Session changed! Re-authenticating...");
       performSilentAuth().then((newSessionState) => {
         monitor.updateSessionState(newSessionState);
       });
       break;
-    case 'session:unchanged':
+    case "session:unchanged":
       // Session is still valid (optional handling)
       break;
-    case 'session:error':
-      console.warn('Session check failed');
+    case "session:error":
+      console.warn("Session check failed");
       break;
-    case 'session:stopped':
-      console.log('Monitor stopped:', event.reason);
+    case "session:stopped":
+      console.log("Monitor stopped:", event.reason);
       // reason: 'user_stopped' | 'too_many_errors'
       break;
   }
@@ -554,20 +581,20 @@ unsubscribe();
 Handles front-channel logout requests on the RP's logout endpoint.
 
 ```typescript
-import { FrontChannelLogoutHandler } from '@authrim/web';
+import { FrontChannelLogoutHandler } from "@authrim/web";
 
 // On your /logout page (loaded in iframe by OP)
 const handler = new FrontChannelLogoutHandler({
-  issuer: 'https://auth.example.com',
-  sessionId: currentSessionId,  // optional, for sid validation
-  requireIss: true,             // require iss parameter
-  requireSid: false,            // require sid parameter
+  issuer: "https://auth.example.com",
+  sessionId: currentSessionId, // optional, for sid validation
+  requireIss: true, // require iss parameter
+  requireSid: false, // require sid parameter
   onLogout: async (params) => {
     // Clear local session
-    localStorage.removeItem('session');
+    localStorage.removeItem("session");
     sessionStorage.clear();
     // Optionally notify your app
-    window.parent?.postMessage({ type: 'logout' }, '*');
+    window.parent?.postMessage({ type: "logout" }, "*");
   },
 });
 
@@ -576,16 +603,17 @@ if (handler.isLogoutRequest()) {
   const result = await handler.handleCurrentUrl();
   if (result.success) {
     // Show logout confirmation using safe DOM methods
-    const message = document.createElement('p');
-    message.textContent = 'You have been logged out.';
+    const message = document.createElement("p");
+    message.textContent = "You have been logged out.";
     document.body.appendChild(message);
   } else {
-    console.error('Logout validation failed:', result.error);
+    console.error("Logout validation failed:", result.error);
   }
 }
 ```
 
 **Security Considerations:**
+
 - Always enable `requireIss: true` and verify the issuer
 - Use `requireSid: true` when session ID is available for CSRF protection
 - Front-channel logout URI must use HTTPS in production
@@ -597,8 +625,12 @@ if (handler.isLogoutRequest()) {
 UI helper for Device Authorization Grant (RFC 8628).
 
 ```typescript
-import { DeviceFlowUI, formatUserCode, getDeviceFlowQRCodeUrl } from '@authrim/web';
-import { DeviceFlowClient } from '@authrim/core';
+import {
+  DeviceFlowUI,
+  formatUserCode,
+  getDeviceFlowQRCodeUrl,
+} from "@authrim/web";
+import { DeviceFlowClient } from "@authrim/core";
 
 // Setup (typically done once)
 const httpClient = new BrowserHttpClient();
@@ -609,14 +641,14 @@ const discovery = await fetchDiscovery(issuer);
 const ui = new DeviceFlowUI({
   client: deviceClient,
   discovery,
-  autoPolling: true,       // optional, default: true
+  autoPolling: true, // optional, default: true
   countdownInterval: 1000, // optional, default: 1000ms
 });
 
 // Subscribe to events
 const unsubscribe = ui.on((event) => {
   switch (event.type) {
-    case 'device:started':
+    case "device:started":
       // Display user code and verification URI
       const userCode = formatUserCode(event.state!.userCode); // "ABCD-1234"
       const qrUrl = getDeviceFlowQRCodeUrl(event.state!);
@@ -626,48 +658,48 @@ const unsubscribe = ui.on((event) => {
       showVerificationUri(event.state!.verificationUri);
       break;
 
-    case 'device:pending':
+    case "device:pending":
       // Update countdown timer
       updateCountdown(event.remainingSeconds!);
       break;
 
-    case 'device:polling':
+    case "device:polling":
       // Show polling indicator
       showPollingStatus();
       break;
 
-    case 'device:slow_down':
+    case "device:slow_down":
       // OP requested slower polling
-      console.log('Slowing down polling...');
+      console.log("Slowing down polling...");
       break;
 
-    case 'device:completed':
+    case "device:completed":
       // Authorization successful!
-      console.log('Tokens:', event.tokens);
+      console.log("Tokens:", event.tokens);
       hideDeviceFlowUI();
       startApp(event.tokens);
       break;
 
-    case 'device:expired':
-      showMessage('Code expired. Please try again.');
+    case "device:expired":
+      showMessage("Code expired. Please try again.");
       break;
 
-    case 'device:denied':
-      showMessage('Authorization was denied.');
+    case "device:denied":
+      showMessage("Authorization was denied.");
       break;
 
-    case 'device:error':
+    case "device:error":
       showError(event.error!.message);
       break;
 
-    case 'device:cancelled':
-      showMessage('Authorization cancelled.');
+    case "device:cancelled":
+      showMessage("Authorization cancelled.");
       break;
   }
 });
 
 // Start device flow
-await ui.start({ scope: 'openid profile' });
+await ui.start({ scope: "openid profile" });
 
 // Cancel if needed (e.g., user clicks cancel button)
 cancelButton.onclick = () => ui.cancel();
@@ -680,9 +712,9 @@ unsubscribe();
 
 ```typescript
 // Format user code with separator
-formatUserCode('ABCD1234');        // "ABCD-1234"
-formatUserCode('ABCD1234', ' ');   // "ABCD 1234"
-formatUserCode('ABCDEF12', '-', 3); // "ABC-DEF-12"
+formatUserCode("ABCD1234"); // "ABCD-1234"
+formatUserCode("ABCD1234", " "); // "ABCD 1234"
+formatUserCode("ABCDEF12", "-", 3); // "ABC-DEF-12"
 
 // Get URL for QR code (prefers verification_uri_complete)
 const url = getDeviceFlowQRCodeUrl(state);
@@ -695,20 +727,20 @@ const url = getDeviceFlowQRCodeUrl(state);
 
 ```typescript
 // Subscribe to auth events
-const unsubscribe = auth.on('auth:login', (event) => {
-  console.log('User logged in:', event.user);
-  console.log('Method:', event.method); // 'passkey' | 'emailCode' | 'social'
+const unsubscribe = auth.on("auth:login", (event) => {
+  console.log("User logged in:", event.user); // optional; use session.get() when needed
+  console.log("Method:", event.method); // 'passkey' | 'emailCode' | 'social' | 'oauth'
 });
 
-auth.on('auth:logout', (event) => {
-  console.log('User logged out');
+auth.on("auth:logout", (event) => {
+  console.log("User logged out");
   if (event.redirectUri) {
     window.location.href = event.redirectUri;
   }
 });
 
-auth.on('token:refreshed', (event) => {
-  console.log('Token refreshed, session:', event.session);
+auth.on("token:refreshed", (event) => {
+  console.log("Token expires at:", event.expiresAt);
 });
 
 // Unsubscribe
@@ -717,20 +749,20 @@ unsubscribe();
 
 **Available Events:**
 
-| Event | Payload | Description |
-|-------|---------|-------------|
-| `auth:login` | `{ session, user, method }` | User logged in |
-| `auth:logout` | `{ redirectUri? }` | User logged out |
-| `token:refreshed` | `{ session }` | Token was refreshed |
-| `session:changed` | `{ session, user }` | Session state changed |
-| `session:expired` | `{ reason }` | Session expired |
-| `auth:error` | `{ error }` | Authentication error |
+| Event             | Payload                       | Description           |
+| ----------------- | ----------------------------- | --------------------- |
+| `auth:login`      | `{ session?, user?, method }` | User logged in        |
+| `auth:logout`     | `{ redirectUri? }`            | User logged out       |
+| `token:refreshed` | `{ expiresAt }`               | Token was refreshed   |
+| `session:changed` | `{ session, user }`           | Session state changed |
+| `session:expired` | `{ reason }`                  | Session expired       |
+| `auth:error`      | `{ error }`                   | Authentication error  |
 
 ---
 
 ### Response Pattern
 
-All methods return a discriminated union:
+Asynchronous business operations return a discriminated union; native fetch and advanced OAuth URL builders keep their transport contracts:
 
 ```typescript
 type AuthResponse<T> =
@@ -738,11 +770,11 @@ type AuthResponse<T> =
   | { data: null; error: AuthError };
 
 interface AuthError {
-  code: string;       // e.g., 'AR001001'
-  error: string;      // e.g., 'invalid_credentials'
-  message: string;    // Human-readable message
+  code: string; // e.g., 'AR001001'
+  error: string; // e.g., 'invalid_credentials'
+  message: string; // Human-readable message
   retryable: boolean;
-  severity: 'info' | 'warn' | 'error' | 'critical';
+  severity: "info" | "warn" | "error" | "critical";
 }
 ```
 
@@ -753,8 +785,8 @@ const { data, error } = await auth.passkey.login();
 
 if (error) {
   // Handle error
-  console.log('Code:', error.code);
-  console.log('Retryable:', error.retryable);
+  console.log("Code:", error.code);
+  console.log("Retryable:", error.retryable);
 
   if (error.retryable) {
     showRetryButton();
@@ -765,8 +797,8 @@ if (error) {
 }
 
 // data is guaranteed to be non-null here
-console.log('User:', data.user);
-console.log('Session:', data.session);
+console.log("User:", data.user);
+console.log("Session:", data.session);
 ```
 
 ---
@@ -776,20 +808,20 @@ console.log('Session:', data.session);
 ### SPA with Passkey Login
 
 ```typescript
-import { createAuthrim } from '@authrim/web';
+import { createAuthrim } from "@authrim/web";
 
 // Initialize
 const auth = await createAuthrim({
-  issuer: 'https://auth.example.com',
-  clientId: 'my-spa',
+  issuer: "https://auth.example.com",
+  clientId: "my-spa",
 });
 
 // Event listeners
-auth.on('auth:login', ({ user }) => {
+auth.on("auth:login", ({ user }) => {
   updateUI(user);
 });
 
-auth.on('auth:logout', () => {
+auth.on("auth:logout", () => {
   showLoginPage();
 });
 
@@ -818,45 +850,46 @@ async function handleLogout() {
 ### OAuth with Session Management
 
 ```typescript
-import { createAuthrim, SessionMonitor } from '@authrim/web';
+import { createAuthrim, SessionMonitor } from "@authrim/web";
 
 // Initialize with OAuth
 const auth = await createAuthrim({
-  issuer: 'https://auth.example.com',
-  clientId: 'my-app',
-  enableOAuth: true,
+  issuer: "https://auth.example.com",
+  clientId: "my-app",
 });
 
 // Login with popup
 const { data, error } = await auth.oauth.popup.login({
-  scopes: ['openid', 'profile', 'email'],
+  scopes: ["openid", "profile", "email"],
 });
 
 if (error) {
-  console.error('Login failed:', error.message);
+  console.error("Login failed:", error.message);
   return;
 }
 
 // Start session monitoring
 const monitor = new SessionMonitor({
-  checkSessionIframeUrl: 'https://auth.example.com/connect/checksession',
-  clientId: 'my-app',
-  opOrigin: 'https://auth.example.com',
+  checkSessionIframeUrl: "https://auth.example.com/connect/checksession",
+  clientId: "my-app",
+  opOrigin: "https://auth.example.com",
 });
 
 monitor.on((event) => {
-  if (event.type === 'session:changed') {
+  if (event.type === "session:changed") {
     // Attempt silent re-auth
-    auth.oauth.silentAuth.check({
-      redirectUri: 'https://app.example.com/silent-callback',
-    }).then(({ data, error }) => {
-      if (data) {
-        monitor.updateSessionState(data.sessionState);
-      } else {
-        // Silent auth failed, redirect to login
-        auth.signOut();
-      }
-    });
+    auth.oauth.silentAuth
+      .check({
+        redirectUri: "https://app.example.com/silent-callback",
+      })
+      .then(({ data, error }) => {
+        if (data) {
+          monitor.updateSessionState(data.sessionState);
+        } else {
+          // Silent auth failed, redirect to login
+          auth.signOut();
+        }
+      });
   }
 });
 
@@ -866,7 +899,11 @@ await monitor.start(data.sessionState);
 ### CLI/TV App with Device Flow
 
 ```typescript
-import { DeviceFlowUI, formatUserCode, getDeviceFlowQRCodeUrl } from '@authrim/web';
+import {
+  DeviceFlowUI,
+  formatUserCode,
+  getDeviceFlowQRCodeUrl,
+} from "@authrim/web";
 
 // Initialize Device Flow UI
 const ui = new DeviceFlowUI({
@@ -877,52 +914,48 @@ const ui = new DeviceFlowUI({
 // Handle events
 ui.on((event) => {
   switch (event.type) {
-    case 'device:started':
-      console.log('\n=== Authorization Required ===');
+    case "device:started":
+      console.log("\n=== Authorization Required ===");
       console.log(`Visit: ${event.state!.verificationUri}`);
       console.log(`Code:  ${formatUserCode(event.state!.userCode)}`);
-      console.log('==============================\n');
+      console.log("==============================\n");
       break;
-    case 'device:pending':
+    case "device:pending":
       process.stdout.write(`\rWaiting... ${event.remainingSeconds}s remaining`);
       break;
-    case 'device:completed':
-      console.log('\n\nAuthorization successful!');
+    case "device:completed":
+      console.log("\n\nAuthorization successful!");
       saveTokens(event.tokens);
       break;
-    case 'device:expired':
-      console.log('\n\nCode expired. Please restart.');
+    case "device:expired":
+      console.log("\n\nCode expired. Please restart.");
       process.exit(1);
       break;
   }
 });
 
 // Start and wait
-await ui.start({ scope: 'openid profile' });
+await ui.start({ scope: "openid profile" });
 ```
 
 ---
 
 ## Storage Security
 
-| Type | Persistence | XSS Risk | Recommendation |
-|------|-------------|----------|----------------|
-| `memory` | Tab only | Lowest | SPA recommended |
-| `sessionStorage` | Tab/reload | Medium | Default |
-| `localStorage` | Permanent | Highest | Explicit opt-in only |
+| Type             | Persistence | XSS Risk | Recommendation                                   |
+| ---------------- | ----------- | -------- | ------------------------------------------------ |
+| `memory`         | Tab only    | Lowest   | Default token store                              |
+| `sessionStorage` | Tab/reload  | Medium   | Explicit token opt-in; default transaction store |
+| `localStorage`   | Permanent   | Highest  | Explicit opt-in only                             |
 
 ---
 
 ## Browser Support
 
-| Browser | Version | WebAuthn |
-|---------|---------|----------|
-| Chrome | 67+ | 67+ |
-| Firefox | 60+ | 60+ |
-| Safari | 13+ | 14+ |
-| Edge | 79+ | 79+ |
+Token sessions require WebCrypto and IndexedDB support for non-extractable CryptoKeys. Shared localStorage refresh tokens additionally require Web Locks. Missing capabilities produce an error without falling back to Bearer. Passkey operations require WebAuthn. Cookie sessions require the configured backend integration.
 
 **WebAuthn Requirements:**
+
 - HTTPS required (except localhost)
 - User gesture required for credential creation
 
@@ -968,7 +1001,7 @@ import type {
   DeviceFlowUIOptions,
   DeviceFlowUIEvent,
   DeviceFlowUIEventType,
-} from '@authrim/web';
+} from "@authrim/web";
 ```
 
 ---
@@ -976,7 +1009,7 @@ import type {
 ## Development
 
 ```bash
-# Install dependencies
+# Clone js-core next to js-web, then install dependencies
 pnpm install
 
 # Run tests
@@ -1008,12 +1041,12 @@ Apache-2.0
 
 ## Related Packages
 
-| Package | Description | Status |
-|---------|-------------|--------|
-| [@authrim/core](https://www.npmjs.com/package/@authrim/core) | Platform-agnostic core library | ✅ Available |
-| @authrim/react | React hooks and components | 🚧 Planned |
-| [@authrim/sveltekit](https://www.npmjs.com/package/@authrim/sveltekit) | SvelteKit integration | ✅ Available |
-| @authrim/vue | Vue.js integration | 🚧 Planned |
+| Package                                                                | Description                    | Status       |
+| ---------------------------------------------------------------------- | ------------------------------ | ------------ |
+| [@authrim/core](https://www.npmjs.com/package/@authrim/core)           | Platform-agnostic core library | ✅ Available |
+| @authrim/react                                                         | React hooks and components     | 🚧 Planned   |
+| [@authrim/sveltekit](https://www.npmjs.com/package/@authrim/sveltekit) | SvelteKit integration          | ✅ Available |
+| @authrim/vue                                                           | Vue.js integration             | 🚧 Planned   |
 
 ---
 
@@ -1022,3 +1055,5 @@ Apache-2.0
 - [Authrim Server](https://github.com/sgrastar/authrim)
 - [Core SDK](https://www.npmjs.com/package/@authrim/core)
 - [Documentation](https://github.com/sgrastar/authrim/tree/main/docs)
+
+For multi-screen service Flows, see the [generated and handwritten form example](examples/service-flow/README.md), including a same-origin backend proxy and real Authrim browser integration tests.

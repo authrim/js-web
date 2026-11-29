@@ -5,10 +5,10 @@ on:
     branches:
       - main
     paths:
-      - 'src/**'
-      - 'package.json'
-      - 'tsup.config.ts'
-      - '.github/workflows/publish.yml'
+      - "src/**"
+      - "package.json"
+      - "tsup.config.ts"
+      - ".github/workflows/publish.yml"
 
 permissions:
   contents: read
@@ -21,16 +21,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Keep this revision paired with the Core version required by Web.
+      - name: Checkout matching Core SDK
+        env:
+          CORE_SDK_REVISION: eda737dc5f1057ef653c17678199d36fd497261f
+        run: |
+          git init ../js-core
+          git -C ../js-core remote add origin https://github.com/authrim/js-core.git
+          git -C ../js-core fetch --depth 1 origin "$CORE_SDK_REVISION"
+          git -C ../js-core checkout --detach FETCH_HEAD
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: "24"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Build Core SDK
+        run: pnpm --filter @authrim/core build
 
       - name: Build
         run: pnpm build
@@ -43,9 +56,9 @@ jobs:
 
       - name: Prepare npm package artifact
         run: |
+          pnpm pack --pack-destination package-artifacts
           mkdir npm-package
-          cp package.json README.md LICENSE npm-package/
-          cp -R dist npm-package/dist
+          tar -xzf package-artifacts/authrim-web-*.tgz --strip-components=1 -C npm-package
 
       - name: Upload npm package artifact
         uses: actions/upload-artifact@v4

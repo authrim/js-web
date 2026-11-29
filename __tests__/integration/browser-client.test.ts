@@ -45,6 +45,13 @@ vi.mock("@authrim/core", async () => {
     CustomerProfileClient,
     DeviceInventoryClient,
     createAuthrimClient: vi.fn().mockResolvedValue({
+      getRequestTokens: vi.fn().mockResolvedValue({
+        accessToken: "mock-access-token",
+        tokenType: "DPoP",
+        expiresAt: Date.now() / 1000 + 3600,
+      }),
+      dpop: new (actual.DPoPManager as new () => object)(),
+      setDiagnosticLogger: vi.fn(),
       buildAuthorizationUrl: vi.fn().mockImplementation((options) => {
         const url = new URL("https://auth.example.com/authorize");
         url.searchParams.set("client_id", "test");
@@ -75,14 +82,26 @@ vi.mock("@authrim/core", async () => {
         .fn()
         .mockResolvedValue({ logoutUrl: "https://auth.example.com/logout" }),
       on: vi.fn().mockReturnValue(() => {}),
+      getUser: vi
+        .fn()
+        .mockResolvedValue({ sub: "user-123", email: "test@example.com" }),
       token: {
+        invalidatePending: vi.fn().mockResolvedValue(undefined),
         getAccessToken: vi.fn().mockResolvedValue("mock-access-token"),
         getTokens: vi.fn().mockResolvedValue({
           accessToken: "mock-access-token",
-          tokenType: "Bearer",
+          tokenType: "DPoP",
+          refreshToken: "refresh-token-1",
           expiresAt: Math.floor(Date.now() / 1000) + 3600,
         }),
         isAuthenticated: vi.fn().mockResolvedValue(true),
+        clear: vi.fn(),
+        setTokens: vi.fn(),
+        refresh: vi.fn().mockResolvedValue({
+          accessToken: "access-token-2",
+          tokenType: "DPoP",
+          expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        }),
       },
     }),
   };
@@ -211,14 +230,14 @@ describe("createAuthrim", () => {
     });
 
     it("should clear the scoped DPoP key on signOut", async () => {
-      const clearSpy = vi
-        .spyOn(BrowserCryptoProvider.prototype, "clearDPoPKeyPair")
-        .mockResolvedValue(undefined);
       const auth = await createAuthrim({
         issuer: "https://auth.example.com",
         clientId: "test-client-id",
       });
 
+      const core = await vi.mocked(createAuthrimClient).mock.results.at(-1)!
+        .value;
+      const clearSpy = vi.spyOn(core.dpop!, "clear");
       await auth.signOut();
 
       expect(clearSpy).toHaveBeenCalledTimes(1);
@@ -237,9 +256,6 @@ describe("createAuthrim", () => {
     });
 
     it("should clear the scoped DPoP key when unlinking the current device", async () => {
-      const clearSpy = vi
-        .spyOn(BrowserCryptoProvider.prototype, "clearDPoPKeyPair")
-        .mockResolvedValue(undefined);
       globalThis.fetch = vi.fn().mockResolvedValue({
         ok: true,
         status: 200,
@@ -260,11 +276,14 @@ describe("createAuthrim", () => {
         issuer: "https://auth.example.com",
         clientId: "test-client-id",
       });
+      const core = await vi.mocked(createAuthrimClient).mock.results.at(-1)!
+        .value;
+      const clearSpy = vi.spyOn(core.dpop!, "clear");
       const result = await auth.devices.unlink("inst-current", {
         accessToken: "access-token",
       });
 
-      expect(result.device_unlink_result.signed_out_required).toBe(true);
+      expect(result.data?.device_unlink_result.signed_out_required).toBe(true);
       expect(clearSpy).toHaveBeenCalledTimes(1);
       clearSpy.mockRestore();
     });
@@ -279,13 +298,13 @@ describe("createAuthrim", () => {
       expect(typeof auth.on).toBe("function");
     });
 
-    it("should not expose oauth namespace by default", async () => {
+    it("should expose OAuth without an enable flag", async () => {
       const auth = await createAuthrim({
         issuer: "https://auth.example.com",
         clientId: "test-client-id",
       });
 
-      expect(auth.oauth).toBeUndefined();
+      expect(auth.oauth).toBeDefined();
     });
   });
 
@@ -431,23 +450,15 @@ describe("createAuthrim", () => {
       );
     });
 
-    it("should enable DPoP token requests when browser refresh tokens require DPoP binding", async () => {
-      await createAuthrim({
-        issuer: "https://auth.example.com",
-        clientId: "test-client-id",
-        enableOAuth: true,
-        browserPublicClientMode: "cookie_fallback",
-        browserRefreshTokenPolicy: "dpop_bound",
-      });
-
-      expect(vi.mocked(createAuthrimClient)).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          dpop: {
-            tokenRequests: true,
-            algorithm: "ES256",
-          },
+    it("rejects browser refresh tokens in cookie profile", async () => {
+      await expect(
+        createAuthrim({
+          issuer: "https://auth.example.com",
+          clientId: "test-client-id",
+          profile: "cookie",
+          browserRefreshTokenPolicy: "dpop_bound",
         }),
-      );
+      ).rejects.toMatchObject({ code: "configuration_error" });
     });
 
     it("should reject profile auto without a framework adapter", async () => {
@@ -537,6 +548,7 @@ describe("createAuthrim", () => {
         issuer: "https://auth.example.com",
         clientId: "test-client-id",
         profile: "token",
+        allowedOrigins: ["http://localhost:3000"],
       });
 
       const response = await auth.fetch("/api/me", {
@@ -561,7 +573,7 @@ describe("createAuthrim", () => {
       ).toBe("mock-dpop-proof:nonce-1");
     });
 
-    it("authrim.fetch should refresh and replay a safe request once after 401", async () => {
+    it("authrim.fetch refreshes through Core and replays a safe request once", async () => {
       globalThis.fetch = vi
         .fn()
         .mockResolvedValueOnce(
@@ -569,20 +581,6 @@ describe("createAuthrim", () => {
             status: 401,
             headers: { "Content-Type": "application/json" },
           }),
-        )
-        .mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              access_token: "access-token-2",
-              refresh_token: "refresh-token-2",
-              token_type: "DPoP",
-              expires_in: 3600,
-            }),
-            {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            },
-          ),
         )
         .mockResolvedValueOnce(
           new Response(JSON.stringify({ ok: true }), {
@@ -593,29 +591,26 @@ describe("createAuthrim", () => {
       const auth = await createAuthrim({
         issuer: "https://auth.example.com",
         clientId: "test-client-id",
-        profile: "token",
-        browserRefreshTokenPolicy: "dpop_bound",
-        storage: { storage: "sessionStorage" },
+        allowedOrigins: ["http://localhost:3000"],
       });
-      const storageKey = auth.session.getStorageKey();
-      sessionStorage.setItem(storageKey, "access-token-1");
-      sessionStorage.setItem(`${storageKey}:refresh`, "refresh-token-1");
-
+      const core = await vi.mocked(createAuthrimClient).mock.results.at(-1)!
+        .value;
+      vi.mocked(core.getRequestTokens)
+        .mockResolvedValueOnce({
+          accessToken: "token-1",
+          tokenType: "DPoP",
+          expiresAt: Date.now() / 1000 + 3600,
+        })
+        .mockResolvedValueOnce({
+          accessToken: "access-token-2",
+          tokenType: "DPoP",
+          expiresAt: Date.now() / 1000 + 3600,
+        });
       const response = await auth.fetch("/api/me");
-
       expect(response.status).toBe(200);
-      expect(globalThis.fetch).toHaveBeenCalledTimes(3);
-      expect(vi.mocked(globalThis.fetch).mock.calls[1][0]).toBe(
-        "https://auth.example.com/token",
-      );
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
       expect(
-        String(vi.mocked(globalThis.fetch).mock.calls[1][1]?.body),
-      ).toContain("grant_type=refresh_token");
-      expect(
-        String(vi.mocked(globalThis.fetch).mock.calls[1][1]?.body),
-      ).toContain("refresh_token=refresh-token-1");
-      expect(
-        new Headers(vi.mocked(globalThis.fetch).mock.calls[2][1]?.headers).get(
+        new Headers(vi.mocked(globalThis.fetch).mock.calls[1][1]?.headers).get(
           "Authorization",
         ),
       ).toBe("DPoP access-token-2");
@@ -635,6 +630,7 @@ describe("createAuthrim", () => {
         issuer: "https://auth.example.com",
         clientId: "test-client-id",
         profile: "token",
+        allowedOrigins: ["http://localhost:3000"],
       });
 
       const response = await auth.fetch("/api/me", {
@@ -657,6 +653,7 @@ describe("createAuthrim", () => {
         issuer: "https://auth.example.com",
         clientId: "test-client-id",
         profile: "token",
+        allowedOrigins: ["http://localhost:3000"],
         browserRefreshTokenPolicy: "dpop_bound",
         storage: { storage: "sessionStorage" },
       });
@@ -689,6 +686,7 @@ describe("createAuthrim", () => {
         issuer: "https://auth.example.com",
         clientId: "test-client-id",
         profile: "token",
+        allowedOrigins: ["http://localhost:3000"],
       });
 
       await expect(
@@ -751,9 +749,7 @@ describe("createAuthrim", () => {
         );
 
         expect(result.data).toBeNull();
-        expect(result.error?.message).toContain(
-          "profile='cookie' does not exchange OAuth codes",
-        );
+        expect(result.error?.message).toContain("backend callback endpoint");
       } finally {
         Object.defineProperty(globalThis, "indexedDB", {
           value: originalIndexedDB,
