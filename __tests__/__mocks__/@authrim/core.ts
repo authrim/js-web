@@ -28,28 +28,14 @@ export function base64urlDecode(str: string): Uint8Array {
 }
 
 // Error class
-export class AuthrimError extends Error {
-  readonly code: string;
-  readonly details?: Record<string, unknown>;
-  readonly meta: { retryable: boolean; severity: "warn" | "error" | "fatal" };
-
-  constructor(
-    code: string,
-    message: string,
-    options?: { details?: Record<string, unknown> },
-  ) {
-    super(message);
-    this.name = "AuthrimError";
-    this.code = code;
-    this.details = options?.details;
-    this.meta = { retryable: false, severity: "error" };
-  }
-}
+// Error mapping is part of the SDK contract; use Core's implementation rather than a stub.
+export { AuthrimError } from "../../../../js-core/packages/core/src/types/errors.js";
 
 export class DPoPManager {
   constructor(..._args: unknown[]) {}
 
   async initialize(): Promise<void> {}
+  async clear(): Promise<void> {}
 
   async calculateAccessTokenHash(_accessToken: string): Promise<string> {
     return "mock-access-token-hash";
@@ -647,6 +633,11 @@ export async function createAuthrimClient(
     logout: async () => ({}),
     on: () => () => {},
     token: {
+      invalidatePending: async () => {},
+      captureAuthentication: async () => ({
+        generation: 0,
+        sharedGeneration: null,
+      }),
       getAccessToken: async () => "mock-access-token",
       getTokens: async () => ({
         accessToken: "mock-access-token",
@@ -656,4 +647,42 @@ export async function createAuthrimClient(
       isAuthenticated: async () => true,
     },
   };
+}
+
+export {
+  AuthorizationClient,
+  normalizeAuthorizationClaims,
+  assertNoBrowserTokenMaterial,
+  getErrorMeta,
+  decodeJwt,
+  tokenResponseToTokenSet,
+} from "../../../../js-core/packages/core/dist/index.js";
+
+// The real-Core contract suite exercises the runtime implementation. Existing isolated UI
+// tests stub this boundary, just as they stub discovery and the credential endpoints.
+export class FlowRuntimeClient {
+  constructor(_options: unknown) {}
+}
+export class FlowRuntimeSession {
+  constructor(_options: unknown) {}
+  async start() {
+    return {};
+  }
+  async get() {
+    return null;
+  }
+  async submit() {
+    return {};
+  }
+  async back() {
+    return {};
+  }
+  async cancel() {
+    return {};
+  }
+  async clear() {}
+  async prepare() {
+    return undefined;
+  }
+  async assertCurrent() {}
 }

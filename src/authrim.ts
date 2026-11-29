@@ -1,3 +1,4 @@
+import type { DirectAuthExchangeRecovery } from "./direct-auth/protocol.js";
 /**
  * Authrim SDK Main Entry Point
  *
@@ -12,6 +13,7 @@ import type {
   EmailCodeVerifyOptions,
   SocialLoginOptions,
   SocialProvider,
+  AuthResult,
   SilentLoginStateData,
   IDiagnosticLogger,
 } from "@authrim/core";
@@ -25,7 +27,6 @@ import type {
   AuthrimConfig,
   Authrim,
   AuthrimBase,
-  AuthrimWithOAuth,
   AuthEventName,
   AuthEventHandler,
   AuthEventPayloads,
@@ -35,6 +36,8 @@ import type {
   SessionNamespace,
   HandoffNamespace,
   DevicesNamespace,
+  StepUpNamespace,
+  CustomerProfilesNamespace,
   SignOutOptions,
   OAuthNamespace,
   AuthResponse,
@@ -61,7 +64,11 @@ import { SocialAuthImpl } from "./direct-auth/social.js";
 import { SessionAuthImpl } from "./direct-auth/session.js";
 import { HandoffAuthImpl } from "./direct-auth/handoff.js";
 
-import { BrowserHttpClient } from "./providers/http.js";
+import { createBrowserJwtVerifier } from "./providers/jwt.js";
+import {
+  BrowserHttpClient,
+  type BrowserHttpOptions,
+} from "./providers/http.js";
 import { BrowserCryptoProvider } from "./providers/crypto.js";
 import {
   createBrowserStorage,
@@ -77,6 +84,14 @@ import {
   StepUpClient,
   createAuthrimClient,
   type TokenSet,
+  type AuthrimClient,
+  AuthorizationClient,
+  normalizeAuthorizationClaims,
+  assertNoBrowserTokenMaterial,
+  FlowRuntimeClient,
+  FlowRuntimeSession,
+  PKCEHelper,
+  type FlowAuthenticationContext,
 } from "@authrim/core";
 import { IframeSilentAuth } from "./auth/iframe-silent-auth.js";
 import { PopupAuth } from "./auth/popup-auth.js";
@@ -157,6 +172,11 @@ class AuthEventEmitter {
 export async function createAuthrim<T extends AuthrimConfig>(
   config: T,
 ): Promise<Authrim<T>> {
+  if (
+    config.security &&
+    !["standard", "fapi2", "fapi2-message-signing"].includes(config.security)
+  )
+    throw new AuthrimError("configuration_error", "Unknown security profile");
   // Initialize providers
   const http = new BrowserHttpClient();
   const crypto = new BrowserCryptoProvider({
@@ -165,54 +185,280 @@ export async function createAuthrim<T extends AuthrimConfig>(
     tenantId: config.tenantId,
   });
   const webSdkProfile = resolveWebSdkProfile(config);
-  const dpopManager = new DPoPManager(crypto, { algorithm: "ES256" });
+
   const useDPoPTokenRequests = shouldUseDPoPTokenRequests(config);
   const storageOptions: BrowserStorageOptions = config.storage ?? {};
   const storage = createBrowserStorage(storageOptions);
+  const transactionStorage = createBrowserStorage({
+    storage: "sessionStorage",
+    prefix: `${config.storage?.prefix ?? "authrim"}:transactions:${encodeURIComponent(config.issuer.replace(/\/+$/, ""))}:${encodeURIComponent(config.clientId)}`,
+  });
+  const scopes =
+    config.browserRefreshTokenPolicy === "dpop_bound"
+      ? [
+          ...new Set([
+            ...(config.scopes ?? ["openid", "profile"]),
+            "offline_access",
+          ]),
+        ]
+      : config.scopes;
+
+  if (config.browserPublicClientMode === "legacy")
+    throw new AuthrimError(
+      "configuration_error",
+      "Legacy browser mode is no longer supported",
+    );
+  if (
+    webSdkProfile === "cookie" &&
+    config.browserRefreshTokenPolicy === "dpop_bound"
+  )
+    throw new AuthrimError(
+      "configuration_error",
+      "Cookie sessions keep refresh tokens on the server",
+    );
+  if (
+    webSdkProfile === "token" &&
+    config.security &&
+    config.security !== "standard"
+  )
+    throw new AuthrimError(
+      "configuration_error",
+      "FAPI requires a confidential backend and profile=cookie",
+    );
+  const cookieSession =
+    webSdkProfile === "cookie"
+      ? {
+          exchangeEndpoint:
+            config.serverSession?.exchangeEndpoint ??
+            "/authrim/session/exchange",
+          sessionEndpoint:
+            config.serverSession?.sessionEndpoint ?? "/authrim/session",
+          logoutEndpoint:
+            config.serverSession?.logoutEndpoint ?? "/authrim/session/logout",
+        }
+      : undefined;
+  if (cookieSession)
+    for (const endpoint of Object.values(cookieSession))
+      assertSameOrigin(endpoint);
+  const coreClient = await createAuthrimClient({
+    issuer: config.issuer,
+    clientId: config.clientId,
+    http,
+    crypto,
+    storage,
+    transactionStorage,
+    redirectUri: config.redirectUri,
+    scopes,
+    resource: config.resource,
+    audience: config.audience,
+    allowedOrigins: config.allowedOrigins,
+    checkResource: config.checkResource,
+    dpop: { tokenRequests: useDPoPTokenRequests, algorithm: "ES256" },
+    verifyJwt: createBrowserJwtVerifier(http),
+  });
+  const dpopManager = coreClient.dpop!;
+  const sessionHttp = {
+    async fetch<T>(url: string, options: BrowserHttpOptions = {}) {
+      if (cookieSession) {
+        assertSameOrigin(url);
+        const headers = Object.fromEntries(
+          new Headers(
+            withCookieProfileCsrfHeaders(
+              options.headers,
+              options.method,
+              config.csrf,
+              undefined,
+            ),
+          ).entries(),
+        );
+        return http.fetch<T>(url, {
+          ...options,
+          headers,
+          credentials: "same-origin",
+        });
+      }
+      if (new URL(url, window.location.href).pathname === "/handoff/verify")
+        return coreClient.requestHandoff<T>(url, options);
+      if (url === `${config.issuer.replace(/\/$/, "")}/token`) {
+        const body = new URLSearchParams(String(options.body ?? ""));
+        if (!body.has("resource") && config.resource)
+          for (const resource of [config.resource].flat())
+            body.append("resource", resource);
+        if (!body.has("audience") && config.audience)
+          body.set("audience", config.audience);
+        if (!body.has("scope") && config.scopes)
+          body.set("scope", config.scopes.join(" "));
+        return coreClient.token.request(body) as Promise<
+          import("@authrim/core").HttpResponse<T>
+        >;
+      }
+      if (
+        url ===
+          `${config.issuer.replace(/\/$/, "")}/api/v1/auth/direct/session` ||
+        url === `${config.issuer.replace(/\/$/, "")}/api/v1/auth/direct/logout`
+      )
+        return coreClient.request<T>(url, options);
+      return http.fetch<T>(url, options);
+    },
+  };
 
   // Initialize event emitter
   const emitter = new AuthEventEmitter();
+  let authGeneration = 0;
+  let signOutTask: Promise<AuthResponse<null>> | null = null;
+  const assertAuthenticationCurrent = (generation: number) => {
+    if (generation !== authGeneration || signOutTask)
+      throw new AuthrimError(
+        "invalid_state",
+        "Authentication was invalidated by sign-out",
+      );
+  };
+  const captureAuthentication = () => {
+    const generation = authGeneration;
+    assertAuthenticationCurrent(generation);
+    return () => assertAuthenticationCurrent(generation);
+  };
+  const runAuthentication = async <T>(
+    operation: () => Promise<T>,
+  ): Promise<T> => {
+    const generation = authGeneration;
+    assertAuthenticationCurrent(generation);
+    const result = await operation();
+    assertAuthenticationCurrent(generation);
+    return result;
+  };
+
+  const runtimeBase = config.serverSession?.flowEndpoint ?? config.issuer;
+  if (config.serverSession?.flowEndpoint) assertSameOrigin(runtimeBase);
+  const flowHttp = {
+    fetch: <T>(url: string, options?: BrowserHttpOptions) => {
+      if (
+        url.endsWith("/cancel") &&
+        new URL(url, window.location.href).origin !== window.location.origin
+      )
+        throw new AuthrimError(
+          "configuration_error",
+          "Flow cancellation requires a same-origin Runtime proxy",
+        );
+      if (cookieSession) {
+        if (!config.serverSession?.flowEndpoint)
+          throw new AuthrimError(
+            "configuration_error",
+            "Cookie Flow requires serverSession.flowEndpoint",
+          );
+        return sessionHttp.fetch<T>(url, options);
+      }
+      if (config.serverSession?.flowEndpoint)
+        return http.fetch<T>(url, {
+          ...options,
+          credentials: "same-origin",
+          headers: Object.fromEntries(
+            new Headers(
+              withCookieProfileCsrfHeaders(
+                options?.headers,
+                options?.method,
+                config.csrf,
+                undefined,
+              ),
+            ).entries(),
+          ),
+        });
+      return http.fetch<T>(url, options);
+    },
+  };
+  const flowSession = new FlowRuntimeSession({
+    client: new FlowRuntimeClient({
+      issuer: config.issuer,
+      baseUrl: runtimeBase
+        ? new URL(runtimeBase, window.location.href).href
+        : undefined,
+      http: flowHttp,
+    }),
+    clientId: config.clientId,
+    scopes,
+    authenticationOnly: !cookieSession,
+    storage: transactionStorage,
+    storageKey: "flow:active",
+  });
+  const flow: AuthrimBase["flow"] = {
+    start: (options) =>
+      wrapWithAuthResponse(async () => {
+        await emailCodeImpl.clearAllPending();
+        return flowSession.start(options);
+      }),
+    get: () => wrapWithAuthResponse(() => flowSession.get()),
+    submit: (input) => wrapWithAuthResponse(() => flowSession.submit(input)),
+    back: (screen) =>
+      wrapWithAuthResponse(async () => {
+        const result = await flowSession.back(screen);
+        await emailCodeImpl.clearAllPending();
+        return result;
+      }),
+    cancel: () =>
+      wrapWithAuthResponse(async () => {
+        const result = await flowSession.cancel();
+        await emailCodeImpl.clearAllPending();
+        return result;
+      }),
+  };
 
   // Create session manager (shared by all auth methods)
   const sessionManager = new SessionAuthImpl({
     issuer: config.issuer,
     clientId: config.clientId,
-    http,
+    http: sessionHttp,
+    coreClient,
+    scopes,
+    cookieSession,
     tokenStorage:
       config.storage?.storage === "sessionStorage"
         ? "sessionStorage"
         : "memory",
-    tokenRequestDPoP: useDPoPTokenRequests
-      ? {
-          required: true,
-          async generateProof(nonce?: string) {
-            await dpopManager.initialize();
-            return dpopManager.generateProof(
-              "POST",
-              `${config.issuer.replace(/\/$/, "")}/token`,
-              {
-                nonce,
-              },
-            );
-          },
-          handleNonce(nonce: string) {
-            dpopManager.handleNonceResponse(nonce);
-          },
-        }
-      : undefined,
   });
+
+  coreClient.on("token:refreshed", (event) => {
+    sessionManager.clearCache();
+    emitter.emit("token:refreshed", { expiresAt: event.expiresAt });
+  });
+  coreClient.on("auth:callback:complete", (event) => {
+    if (event.success && !signOutTask) {
+      sessionManager.clearCache();
+      emitter.emit("auth:login", { method: "oauth" });
+    }
+  });
+  coreClient.on("auth:required", () =>
+    emitter.emit("session:expired", { reason: "revoked" }),
+  );
 
   // Token exchange callback
   const exchangeToken = async (
     authCode: string,
     codeVerifier: string,
     providerId?: string,
+    flowContext?: FlowAuthenticationContext,
+    recovery?: DirectAuthExchangeRecovery,
   ) => {
+    const generation = authGeneration;
+    assertAuthenticationCurrent(generation);
+    if (flowContext) await flowSession.assertCurrent(flowContext);
+    if (config.security && config.security !== "standard")
+      throw new AuthrimError(
+        "configuration_error",
+        "Use signIn.redirect() with the configured confidential FAPI backend",
+      );
+    await ensureBrowserDPoPPreflight(
+      crypto,
+      resolveBrowserPublicClientMode(config),
+      useDPoPTokenRequests,
+    );
+    assertAuthenticationCurrent(generation);
     return sessionManager.exchangeToken(
       authCode,
       codeVerifier,
       config.browserRefreshTokenPolicy === "dpop_bound",
       providerId,
+      flowContext,
+      recovery,
     );
   };
 
@@ -220,9 +466,17 @@ export async function createAuthrim<T extends AuthrimConfig>(
   const passkeyImpl = new PasskeyAuthImpl({
     issuer: config.issuer,
     clientId: config.clientId,
-    http,
+    http: {
+      fetch: <T>(url: string, options?: BrowserHttpOptions) =>
+        url.includes("/passkey/register/")
+          ? protectedHttp.fetch<T>(url, options)
+          : http.fetch<T>(url, options),
+    },
     crypto,
-    exchangeToken,
+    exchangeToken: (artifact, verifier, context) =>
+      exchangeToken(artifact, verifier, undefined, context),
+    flow: flowSession,
+    scopes,
   });
 
   const emailCodeImpl = new EmailCodeAuthImpl({
@@ -230,24 +484,74 @@ export async function createAuthrim<T extends AuthrimConfig>(
     clientId: config.clientId,
     http,
     crypto,
-    exchangeToken,
+    exchangeToken: (artifact, verifier, context, recovery) =>
+      exchangeToken(artifact, verifier, undefined, context, recovery),
+    flow: flowSession,
+    transactionStorage,
+    scopes,
   });
+  await emailCodeImpl.restorePending();
 
   const socialImpl = new SocialAuthImpl({
+    scopes,
     issuer: config.issuer,
     clientId: config.clientId,
     crypto,
-    storage,
+    storage: transactionStorage,
+    captureAuthentication,
     exchangeToken,
+    exchangeHandoff: async (token, state, verifier, challenge, context) => {
+      const assertCurrent = captureAuthentication();
+      if (context) await flowSession.assertCurrent(context);
+      assertCurrent();
+      return sessionManager.exchangeHandoff(
+        token,
+        state,
+        verifier,
+        challenge,
+        context,
+      );
+    },
+    flow: flowSession,
   });
 
   // Create Handoff implementation
   const handoffImpl = new HandoffAuthImpl(
     config.issuer,
     config.clientId,
-    http,
+    {
+      fetch: <T>(url: string, options?: BrowserHttpOptions) =>
+        coreClient.requestHandoff<T>(url, options ?? {}),
+    },
     (accessToken) => sessionManager.setAccessToken(accessToken),
+    (response) => sessionManager.storeTokenResponse(response),
   );
+
+  async function directResult(
+    operation: () => Promise<AuthResult>,
+    method: "passkey" | "emailCode" | "social",
+  ): Promise<AuthResponse<AuthSessionData>> {
+    const generation = authGeneration;
+    const response = await wrapWithAuthResponse(() =>
+      runAuthentication(operation),
+    );
+    if (generation !== authGeneration || signOutTask)
+      return failureFromParams({
+        code: "invalid_state",
+        error: "invalid_state",
+        message: "Authentication was invalidated by sign-out",
+      });
+    const result = response.error
+      ? response
+      : authResultToResponse(response.data);
+    if (result.data && (result.data.tokens || result.data.session))
+      emitter.emit("auth:login", {
+        session: result.data.session,
+        user: result.data.user,
+        method,
+      });
+    return result;
+  }
 
   // ==========================================================================
   // Passkey Namespace
@@ -255,29 +559,11 @@ export async function createAuthrim<T extends AuthrimConfig>(
 
   const passkey: PasskeyNamespace = {
     async login(options?: PasskeyLoginOptions) {
-      const result = await passkeyImpl.login(options);
-      const response = authResultToResponse(result);
-      if (response.data?.session && response.data?.user) {
-        emitter.emit("auth:login", {
-          session: response.data.session,
-          user: response.data.user,
-          method: "passkey",
-        });
-      }
-      return response;
+      return directResult(() => passkeyImpl.login(options), "passkey");
     },
 
     async signUp(options: PasskeySignUpOptions) {
-      const result = await passkeyImpl.signUp(options);
-      const response = authResultToResponse(result);
-      if (response.data?.session && response.data?.user) {
-        emitter.emit("auth:login", {
-          session: response.data.session,
-          user: response.data.user,
-          method: "passkey",
-        });
-      }
-      return response;
+      return directResult(() => passkeyImpl.signUp(options), "passkey");
     },
 
     async register(options?: PasskeyRegisterOptions) {
@@ -307,7 +593,7 @@ export async function createAuthrim<T extends AuthrimConfig>(
   const emailCode: EmailCodeNamespace = {
     async send(email: string, options?: EmailCodeSendOptions) {
       return wrapWithAuthResponse(
-        async () => emailCodeImpl.send(email, options),
+        () => runAuthentication(() => emailCodeImpl.send(email, options)),
         "AR002000",
       );
     },
@@ -317,16 +603,14 @@ export async function createAuthrim<T extends AuthrimConfig>(
       code: string,
       options?: EmailCodeVerifyOptions,
     ) {
-      const result = await emailCodeImpl.verify(email, code, options);
-      const response = authResultToResponse(result);
-      if (response.data?.session && response.data?.user) {
-        emitter.emit("auth:login", {
-          session: response.data.session,
-          user: response.data.user,
-          method: "emailCode",
-        });
-      }
-      return response;
+      return directResult(
+        () => emailCodeImpl.verify(email, code, options),
+        "emailCode",
+      );
+    },
+
+    getPendingVerification(email?: string) {
+      return emailCodeImpl.getPendingVerification(email);
     },
 
     hasPendingVerification(email: string) {
@@ -338,7 +622,7 @@ export async function createAuthrim<T extends AuthrimConfig>(
     },
 
     clearPendingVerification(email: string) {
-      emailCodeImpl.clearPendingVerification(email);
+      return emailCodeImpl.clearPendingVerification(email);
     },
   };
 
@@ -351,16 +635,10 @@ export async function createAuthrim<T extends AuthrimConfig>(
       provider: SocialProvider,
       options?: SocialLoginOptions,
     ) {
-      const result = await socialImpl.loginWithPopup(provider, options);
-      const response = authResultToResponse(result);
-      if (response.data?.session && response.data?.user) {
-        emitter.emit("auth:login", {
-          session: response.data.session,
-          user: response.data.user,
-          method: "social",
-        });
-      }
-      return response;
+      return directResult(
+        () => socialImpl.loginWithPopup(provider, options),
+        "social",
+      );
     },
 
     async loginWithRedirect(
@@ -371,16 +649,7 @@ export async function createAuthrim<T extends AuthrimConfig>(
     },
 
     async handleCallback() {
-      const result = await socialImpl.handleCallback();
-      const response = authResultToResponse(result);
-      if (response.data?.session && response.data?.user) {
-        emitter.emit("auth:login", {
-          session: response.data.session,
-          user: response.data.user,
-          method: "social",
-        });
-      }
-      return response;
+      return directResult(() => socialImpl.handleCallback(), "social");
     },
 
     hasCallbackParams() {
@@ -398,37 +667,43 @@ export async function createAuthrim<T extends AuthrimConfig>(
 
   const session: SessionNamespace = {
     async get(): Promise<AuthResponse<AuthSessionData | null>> {
-      const sessionData = await sessionManager.get();
-      if (!sessionData) {
-        return success(null);
-      }
-
-      const user = await sessionManager.getUser();
-      if (!user) {
-        return success(null);
-      }
-
-      return success({
-        session: sessionData,
-        user,
+      return wrapWithAuthResponse(async () => {
+        const sessionData = await sessionManager.get();
+        if (!sessionData) {
+          return null;
+        }
+        const user = await sessionManager.getUser();
+        if (!user) return null;
+        return { session: sessionData, user };
       });
     },
 
-    validate() {
-      return sessionManager.validate();
-    },
-
-    getUser() {
-      return sessionManager.getUser();
-    },
-
-    refresh() {
-      return sessionManager.refresh();
-    },
-
-    isAuthenticated() {
-      return sessionManager.isAuthenticated();
-    },
+    validate: () =>
+      wrapWithAuthResponse(async () => {
+        const current = await sessionManager.get();
+        return !!current && Date.now() < new Date(current.expiresAt).getTime();
+      }),
+    getUser: () => wrapWithAuthResponse(() => sessionManager.getUser()),
+    refresh: () =>
+      wrapWithAuthResponse(async () => {
+        if (
+          !cookieSession &&
+          (await coreClient.token.getTokens())?.refreshToken
+        )
+          await coreClient.token.refresh();
+        const current = await sessionManager.refresh();
+        if (!current) return null;
+        return {
+          session: current,
+          user: (await sessionManager.getUser()) ?? undefined,
+        };
+      }),
+    isAuthenticated: () =>
+      wrapWithAuthResponse(() =>
+        cookieSession
+          ? sessionManager.isAuthenticated()
+          : coreClient.isAuthenticated(),
+      ),
 
     clearCache() {
       sessionManager.clearCache();
@@ -450,24 +725,66 @@ export async function createAuthrim<T extends AuthrimConfig>(
       clientId: string,
       options,
     ) {
-      return handoffImpl.verifyToken(handoffToken, state, clientId, options);
+      return wrapWithAuthResponse(async () => {
+        if (webSdkProfile === "cookie") throw cookieProfileTokenExchangeError();
+        await ensureBrowserDPoPPreflight(
+          crypto,
+          resolveBrowserPublicClientMode(config),
+          useDPoPTokenRequests,
+        );
+        await dpopManager.initialize();
+        const proof = await dpopManager.generateProof(
+          "POST",
+          `${config.issuer.replace(/\/$/, "")}/handoff/verify`,
+        );
+        const result = await handoffImpl.verifyToken(
+          handoffToken,
+          state,
+          clientId,
+          { ...options, dpopProof: proof },
+        );
+        if (result.token_type !== "DPoP")
+          throw new AuthrimError(
+            "token_binding_failed",
+            "Handoff requires a DPoP token",
+          );
+        return result;
+      });
     },
 
-    async verifyAndSave(handoffToken: string, state: string, options) {
-      const result = await handoffImpl.verifyAndSave(
-        handoffToken,
-        state,
-        options,
-      );
-
-      // Emit auth:login event (handled at authrim.ts level, not in impl)
-      emitter.emit("auth:login", {
-        session: result.session,
-        user: result.user,
-        method: "social", // Handoff is considered social login for now
+    async verifyAndSave(handoffToken: string, state: string, _options) {
+      return wrapWithAuthResponse(async () => {
+        const assertCurrent = captureAuthentication();
+        if (webSdkProfile === "cookie") throw cookieProfileTokenExchangeError();
+        if (!state || sessionStorage.getItem("authrim:handoff:state") !== state)
+          throw new AuthrimError("state_mismatch", "Invalid handoff state");
+        const pkce = await new PKCEHelper(crypto).generatePKCE();
+        assertCurrent();
+        const result = await sessionManager.exchangeHandoff(
+          handoffToken,
+          state,
+          pkce.codeVerifier,
+          pkce.codeChallenge,
+        );
+        assertCurrent();
+        if (!result.session || !result.user)
+          throw new AuthrimError(
+            "invalid_response",
+            "Missing handoff session or user",
+          );
+        for (const key of ["state", "nonce", "redirect_uri"])
+          sessionStorage.removeItem(`authrim:handoff:${key}`);
+        emitter.emit("auth:login", {
+          session: result.session,
+          user: result.user,
+          method: "social",
+        });
+        return {
+          session: result.session,
+          user: result.user,
+          expiresAt: new Date(result.session.expiresAt),
+        };
       });
-
-      return result;
     },
   };
 
@@ -475,25 +792,62 @@ export async function createAuthrim<T extends AuthrimConfig>(
   // Sign Out
   // ==========================================================================
 
-  async function signOut(options?: SignOutOptions): Promise<void> {
-    // Clear session first
-    await sessionManager.logout(options);
-    await crypto.clearDPoPKeyPair();
-
-    // Emit logout event after clearing session
-    emitter.emit("auth:logout", { redirectUri: options?.redirectUri });
+  function signOut(options?: SignOutOptions): Promise<AuthResponse<null>> {
+    if (signOutTask) return signOutTask;
+    authGeneration++;
+    const oauthInvalidated = coreClient.token.invalidatePending();
+    const task = wrapWithAuthResponse<null>(async () => {
+      // Invalidate credential work immediately; session writes already in flight are drained
+      // by logout before the backend revokes the last Cookie/session.
+      const invalidated = Promise.allSettled([
+        oauthInvalidated,
+        socialImpl.clearPending(),
+        flowSession.clear(),
+        emailCodeImpl.clearAllPending(),
+      ]);
+      try {
+        await sessionManager.logout({ ...options, redirectUri: undefined });
+      } finally {
+        await invalidated;
+        try {
+          try {
+            await flowSession.clear();
+          } finally {
+            await emailCodeImpl.clearAllPending();
+          }
+        } finally {
+          try {
+            await coreClient.token.clear();
+          } finally {
+            await coreClient.dpop?.clear();
+            sessionManager.clearCache();
+            emitter.emit("auth:logout", { redirectUri: options?.redirectUri });
+          }
+        }
+      }
+      if (options?.redirectUri) window.location.assign(options.redirectUri);
+      return null;
+    });
+    signOutTask = task;
+    void task.then(
+      () => {
+        signOutTask = null;
+      },
+      () => {
+        signOutTask = null;
+      },
+    );
+    return task;
   }
-
-  async function signOutApplicationGroup(
+  function signOutApplicationGroup(
     options?: Omit<SignOutOptions, "logoutScope">,
-  ): Promise<void> {
-    await signOut({ ...options, logoutScope: "group" });
+  ): Promise<AuthResponse<null>> {
+    return signOut({ ...options, logoutScope: "group" });
   }
-
-  async function signOutAll(
+  function signOutAll(
     options?: Omit<SignOutOptions, "logoutScope">,
-  ): Promise<void> {
-    await signOut({ ...options, logoutScope: "global" });
+  ): Promise<AuthResponse<null>> {
+    return signOut({ ...options, logoutScope: "global" });
   }
 
   // ==========================================================================
@@ -507,49 +861,109 @@ export async function createAuthrim<T extends AuthrimConfig>(
     return emitter.on(event, handler);
   }
 
+  const protectedHttp = {
+    async fetch<T>(url: string, options: BrowserHttpOptions = {}) {
+      if (!cookieSession) return coreClient.requestWithToken<T>(url, options);
+      const endpoint = config.serverSession?.apiEndpoint;
+      if (!endpoint)
+        throw new AuthrimError(
+          "configuration_error",
+          "Configure serverSession.apiEndpoint for backend-proxied protected operations",
+        );
+      assertSameOrigin(endpoint);
+      const base = config.issuer.replace(/\/$/, "");
+      if (!url.startsWith(`${base}/`))
+        throw new AuthrimError(
+          "origin_not_allowed",
+          "Invalid Authrim API target",
+        );
+      const headers = new Headers(options.headers);
+      headers.delete("Authorization");
+      headers.delete("DPoP");
+      return sessionHttp.fetch<T>(
+        `${endpoint.replace(/\/$/, "")}${url.slice(base.length)}`,
+        { ...options, headers: Object.fromEntries(headers.entries()) },
+      );
+    },
+  };
   const stepUpClient = new StepUpClient({
     issuer: config.issuer,
-    http,
+    http: protectedHttp,
   });
-  const customerProfiles = new CustomerProfileClient({
+  const customerProfileClient = new CustomerProfileClient({
     issuer: config.issuer,
-    http,
+    http: protectedHttp,
   });
+  const stepUp: StepUpNamespace = {
+    start: (request, options) =>
+      wrapWithAuthResponse(() => stepUpClient.start(request, options)),
+    getAction: (id, options) =>
+      wrapWithAuthResponse(() => stepUpClient.getAction(id, options)),
+    complete: (id, request, options) =>
+      wrapWithAuthResponse(() => stepUpClient.complete(id, request, options)),
+    resend: (id, options) =>
+      wrapWithAuthResponse(() => stepUpClient.resend(id, options)),
+    cancel: (id, options) =>
+      wrapWithAuthResponse(() => stepUpClient.cancel(id, options)),
+  };
+  const customerProfiles: CustomerProfilesNamespace = {
+    getWithElevationGrant: (id, options) =>
+      wrapWithAuthResponse(() =>
+        customerProfileClient.getWithElevationGrant(id, options),
+      ),
+    updateDelegated: (id, input, options) =>
+      wrapWithAuthResponse(() =>
+        customerProfileClient.updateDelegated(id, input, options),
+      ),
+  };
   const deviceInventoryClient = new DeviceInventoryClient({
     issuer: config.issuer,
-    http,
+    http: protectedHttp,
   });
   const devices: DevicesNamespace = {
     list(options) {
-      return deviceInventoryClient.list({
-        ...(options ?? {}),
-        accessToken: resolveDeviceInventoryAccessToken(
-          sessionManager,
-          options?.accessToken,
-        ),
-      });
+      return wrapWithAuthResponse(async () =>
+        deviceInventoryClient.list({
+          ...(options ?? {}),
+          accessToken: cookieSession
+            ? undefined
+            : await resolveDeviceInventoryAccessToken(
+                coreClient,
+                options?.accessToken,
+              ),
+        }),
+      );
     },
     rename(deviceId, displayName, options) {
-      return deviceInventoryClient.rename(deviceId, displayName, {
-        ...(options ?? {}),
-        accessToken: resolveDeviceInventoryAccessToken(
-          sessionManager,
-          options?.accessToken,
-        ),
-      });
+      return wrapWithAuthResponse(async () =>
+        deviceInventoryClient.rename(deviceId, displayName, {
+          ...(options ?? {}),
+          accessToken: cookieSession
+            ? undefined
+            : await resolveDeviceInventoryAccessToken(
+                coreClient,
+                options?.accessToken,
+              ),
+        }),
+      );
     },
     async unlink(deviceId, options) {
-      const result = await deviceInventoryClient.unlink(deviceId, {
-        ...(options ?? {}),
-        accessToken: resolveDeviceInventoryAccessToken(
-          sessionManager,
-          options?.accessToken,
-        ),
+      return wrapWithAuthResponse(async () => {
+        const result = await deviceInventoryClient.unlink(deviceId, {
+          ...(options ?? {}),
+          accessToken: cookieSession
+            ? undefined
+            : await resolveDeviceInventoryAccessToken(
+                coreClient,
+                options?.accessToken,
+              ),
+        });
+        if (result.device_unlink_result.signed_out_required) {
+          await coreClient.token.clear();
+          await coreClient.dpop?.clear();
+        }
+        return result;
       });
-      if (result.device_unlink_result.signed_out_required) {
-        await crypto.clearDPoPKeyPair();
-      }
-      return result;
     },
   };
 
@@ -558,22 +972,36 @@ export async function createAuthrim<T extends AuthrimConfig>(
     init: AuthrimFetchOptions = {},
   ): Promise<Response> {
     const requestProfile = init.profile ?? webSdkProfile;
+    if (requestProfile !== webSdkProfile)
+      throw new AuthrimError(
+        "configuration_error",
+        "A request cannot change its session profile",
+      );
+    const requestUrl = toAbsoluteRequestUrl(input);
+    if (requestProfile === "cookie") assertSameOrigin(requestUrl);
+    else assertTrustedRequestOrigin(requestUrl, config);
     const { profile: _profile, accessToken, csrfToken, ...requestInit } = init;
 
     if (requestProfile === "cookie") {
       return globalThis.fetch(input, {
         ...requestInit,
         headers: withCookieProfileCsrfHeaders(
-          requestInit.headers,
-          requestInit.method,
+          requestInit.headers ??
+            (input instanceof Request ? input.headers : undefined),
+          requestInit.method ??
+            (input instanceof Request ? input.method : "GET"),
           config.csrf,
           csrfToken,
         ),
         credentials: requestInit.credentials ?? "include",
+        redirect: "error",
       });
     }
 
-    const token = accessToken ?? sessionManager.getToken();
+    const requestTokens = accessToken
+      ? undefined
+      : await coreClient.getRequestTokens(requestUrl);
+    const token = accessToken ?? requestTokens?.accessToken;
     if (!token) {
       throw new AuthrimError(
         "no_tokens",
@@ -581,23 +1009,30 @@ export async function createAuthrim<T extends AuthrimConfig>(
       );
     }
 
+    const tokenSet = requestTokens;
     const response = await fetchWithDPoP(
       input,
       requestInit,
       token,
       dpopManager,
+      accessToken ? "DPoP" : (tokenSet?.tokenType ?? "DPoP"),
     );
     const method =
       requestInit.method ?? (input instanceof Request ? input.method : "GET");
     if (
       response.status !== 401 ||
       accessToken ||
-      !isReplayAllowed(method, requestInit.headers, input)
+      !isReplayAllowed(method, requestInit.headers, input, requestInit.body)
     ) {
       return response;
     }
 
-    const refreshedAccessToken = await sessionManager.refreshAccessToken();
+    if (!(await coreClient.token.getTokens())?.refreshToken) return response;
+    const oauthError = await readOAuthErrorResponse(response);
+    if (oauthError?.error === "use_dpop_nonce") return response;
+    await sessionManager.refreshAccessToken();
+    const refreshedAccessToken = (await coreClient.getRequestTokens(requestUrl))
+      .accessToken;
     if (!refreshedAccessToken) {
       return response;
     }
@@ -609,23 +1044,125 @@ export async function createAuthrim<T extends AuthrimConfig>(
   // Base Client
   // ==========================================================================
 
+  const oauthNamespace = await createOAuthNamespace(
+    config,
+    emitter,
+    coreClient,
+    crypto,
+    captureAuthentication,
+  );
+  const checkEndpoint = config.serverSession?.checkEndpoint ?? "/authrim/check";
+  const cookieCheck = new AuthorizationClient(
+    {
+      fetch: <T>(url: string, options?: import("@authrim/core").HttpOptions) =>
+        sessionHttp.fetch<T>(url, options),
+    },
+    checkEndpoint,
+  );
+  const authorization: AuthrimBase["authorization"] = {
+    get: () =>
+      wrapWithAuthResponse(async () => {
+        if (!cookieSession) return coreClient.authorization.get();
+        const response = await sessionHttp.fetch<Record<string, unknown>>(
+          cookieSession.sessionEndpoint,
+          { method: "GET" },
+        );
+        assertNoBrowserTokenMaterial(response.data, "Cookie session");
+        if (response.status === 401) return null;
+        if (!response.ok)
+          throw new AuthrimError(
+            "session_check_failed",
+            "Unable to load authorization",
+          );
+        const user = response.data.user;
+        return user && typeof user === "object"
+          ? normalizeAuthorizationClaims(
+              user as Record<string, unknown>,
+              "session",
+            )
+          : null;
+      }),
+    check: (permission) =>
+      wrapWithAuthResponse(() =>
+        cookieSession
+          ? cookieCheck.check(permission)
+          : coreClient.authorization.check(permission),
+      ),
+    checkBatch: (permissions, options) =>
+      wrapWithAuthResponse(() =>
+        cookieSession
+          ? cookieCheck.checkBatch(permissions, options)
+          : coreClient.authorization.checkBatch(permissions, options),
+      ),
+  };
+  const redirect: AuthrimBase["signIn"]["redirect"] = (options) =>
+    wrapWithAuthResponse(async () => {
+      const assertCurrent = captureAuthentication();
+      if (cookieSession) {
+        const url = new URL(
+          config.serverSession?.loginEndpoint ?? "/authrim/login",
+          window.location.href,
+        );
+        assertSameOrigin(url.href);
+        if (options?.state !== undefined || options?.nonce !== undefined)
+          throw new AuthrimError(
+            "configuration_error",
+            "State and nonce are managed by the SDK/backend",
+          );
+        url.searchParams.set("security", config.security ?? "standard");
+        const values = {
+          redirect_uri: options?.redirectUri ?? config.redirectUri,
+          scope: (options?.scopes ?? config.scopes)?.join(" "),
+          audience: options?.audience ?? config.audience,
+          prompt: options?.prompt,
+          login_hint: options?.loginHint,
+          max_age: options?.maxAge,
+          acr_values: options?.acrValues,
+        };
+        for (const [key, value] of Object.entries(values))
+          if (value !== undefined) url.searchParams.set(key, String(value));
+        const resources = options?.resource ?? config.resource;
+        if (resources !== undefined) {
+          url.searchParams.delete("resource");
+          for (const resource of [resources].flat())
+            url.searchParams.append("resource", resource);
+        }
+        window.location.assign(url.href);
+        return null;
+      }
+      await ensureBrowserDPoPPreflight(
+        crypto,
+        resolveBrowserPublicClientMode(config),
+        useDPoPTokenRequests,
+      );
+      const result = await oauthNamespace.buildAuthorizationUrl(options);
+      assertCurrent();
+      window.location.assign(result.url);
+      return null;
+    });
+
   const baseClient: AuthrimBase = {
+    flow,
+    authorization,
+    handleCallback: (url = window.location.href) =>
+      oauthNamespace.handleCallback(url),
     passkey,
     emailCode,
     social,
     session,
     handoff,
-    stepUp: stepUpClient,
+    stepUp,
     customerProfiles,
     devices,
     fetch: authFetch,
-    signIn: createShortcuts.signIn(passkey, social),
+    signIn: { ...createShortcuts.signIn(passkey, social), redirect },
     signUp: createShortcuts.signUp(passkey),
     signOut,
     signOutApplicationGroup,
     signOutAll,
     on,
     setDiagnosticLogger(logger: IDiagnosticLogger | null) {
+      coreClient.setDiagnosticLogger(logger);
       sessionManager.setDiagnosticLogger(logger);
       passkeyImpl.setDiagnosticLogger(logger);
       emailCodeImpl.setDiagnosticLogger(logger);
@@ -638,25 +1175,15 @@ export async function createAuthrim<T extends AuthrimConfig>(
   // OAuth Namespace (optional)
   // ==========================================================================
 
-  if (config.enableOAuth) {
-    const oauthNamespace = await createOAuthNamespace(config, emitter);
-
-    const clientWithOAuth: AuthrimWithOAuth = {
-      ...baseClient,
-      oauth: oauthNamespace,
-    };
-
-    return clientWithOAuth as Authrim<T>;
-  }
-
-  return baseClient as Authrim<T>;
+  return { ...baseClient, oauth: oauthNamespace } as Authrim<T>;
 }
 
-function resolveDeviceInventoryAccessToken(
-  sessionManager: SessionAuthImpl,
+async function resolveDeviceInventoryAccessToken(
+  coreClient: AuthrimClient,
   explicitAccessToken?: string,
-): string {
-  const token = explicitAccessToken ?? sessionManager.getToken();
+): Promise<string> {
+  const token =
+    explicitAccessToken ?? (await coreClient.token.getAccessToken());
   if (!token) {
     throw new AuthrimError(
       "invalid_request",
@@ -670,41 +1197,59 @@ async function fetchWithDPoP(
   input: RequestInfo | URL,
   init: RequestInit,
   accessToken: string,
-  dpopManager: DPoPManager,
+  dpopManager: Pick<
+    DPoPManager,
+    | "initialize"
+    | "calculateAccessTokenHash"
+    | "generateProof"
+    | "handleNonceResponse"
+  >,
+  tokenType: "Bearer" | "DPoP" = "DPoP",
 ): Promise<Response> {
-  await dpopManager.initialize();
-  const method =
-    init.method ?? (input instanceof Request ? input.method : "GET");
+  if (tokenType === "DPoP") await dpopManager.initialize();
+  const originalRequest = input instanceof Request ? input.clone() : undefined;
+  const method = init.method ?? originalRequest?.method ?? "GET";
 
   const send = async (nonce?: string) => {
     const uri = toAbsoluteRequestUrl(input);
-    const accessTokenHash =
-      await dpopManager.calculateAccessTokenHash(accessToken);
-    const proof = await dpopManager.generateProof(method, uri, {
-      accessTokenHash,
-      nonce,
-    });
+    const proof =
+      tokenType === "DPoP"
+        ? await dpopManager.generateProof(method, uri, {
+            accessTokenHash:
+              await dpopManager.calculateAccessTokenHash(accessToken),
+            nonce,
+          })
+        : undefined;
     const headers = new Headers(
       init.headers ?? (input instanceof Request ? input.headers : undefined),
     );
-    headers.set("Authorization", `DPoP ${accessToken}`);
-    headers.set("DPoP", proof);
+    headers.set("Authorization", `${tokenType} ${accessToken}`);
+    if (tokenType === "DPoP") headers.set("DPoP", proof!);
+    else headers.delete("DPoP");
 
-    return globalThis.fetch(input, {
+    return globalThis.fetch(originalRequest ? originalRequest.clone() : input, {
       ...init,
       method,
       headers,
+      redirect: "error",
     });
   };
 
   const response = await send();
   const nonce = getDPoPNonce(response);
+  if (nonce && tokenType === "DPoP")
+    dpopManager.handleNonceResponse(nonce, toAbsoluteRequestUrl(input));
+  const error =
+    response.status === 401 ? await readOAuthErrorResponse(response) : null;
   if (
     response.status === 401 &&
+    tokenType === "DPoP" &&
+    (error?.error === "use_dpop_nonce" ||
+      response.headers.get("WWW-Authenticate")?.includes("use_dpop_nonce")) &&
     nonce &&
-    isReplayAllowed(method, init.headers, input)
+    isReplayAllowed(method, init.headers, input, init.body)
   ) {
-    dpopManager.handleNonceResponse(nonce);
+    dpopManager.handleNonceResponse(nonce, toAbsoluteRequestUrl(input));
     const retryResponse = await send(nonce);
     await throwIfDPoPBindingError(retryResponse);
     return retryResponse;
@@ -781,7 +1326,10 @@ function isReplayAllowed(
   method: string,
   headers: HeadersInit | undefined,
   input: RequestInfo | URL,
+  body?: BodyInit | null,
 ): boolean {
+  if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream)
+    return false;
   const normalizedMethod = method.toUpperCase();
   if (["GET", "HEAD", "OPTIONS"].includes(normalizedMethod)) {
     return true;
@@ -826,45 +1374,14 @@ function toAbsoluteRequestUrl(input: RequestInfo | URL): string {
  */
 async function createOAuthNamespace(
   config: AuthrimConfig,
-  emitter: AuthEventEmitter,
+  _emitter: AuthEventEmitter,
+  coreClient: AuthrimClient,
+  crypto: BrowserCryptoProvider,
+  captureAuthentication: () => () => void,
 ): Promise<OAuthNamespace> {
-  const http = new BrowserHttpClient();
-  const crypto = new BrowserCryptoProvider({
-    issuer: config.issuer,
-    clientId: config.clientId,
-    tenantId: config.tenantId,
-  });
-  const storageOptions: BrowserStorageOptions = config.storage ?? {};
-  const storage = createBrowserStorage(storageOptions);
-
-  // Fetch public client configuration from server
-  // This includes client-specific settings like login_ui_url
-  const { fetchClientConfig } = await import("./utils/client-config.js");
-  const clientConfig = await fetchClientConfig(config.issuer, config.clientId);
-
-  if (clientConfig) {
-    console.debug("[Authrim] Client configuration loaded:", {
-      client_id: clientConfig.client_id,
-      client_name: clientConfig.client_name,
-      login_ui_url: clientConfig.login_ui_url,
-    });
-  }
-
-  // Create core OAuth client
   const resolvedProfile = resolveWebSdkProfile(config);
   const browserPublicClientMode = resolveBrowserPublicClientMode(config);
   const useDPoPTokenRequests = shouldUseDPoPTokenRequests(config);
-  const coreClient = await createAuthrimClient({
-    issuer: config.issuer,
-    clientId: config.clientId,
-    http,
-    crypto,
-    storage,
-    dpop: {
-      tokenRequests: useDPoPTokenRequests,
-      algorithm: "ES256",
-    },
-  });
 
   // Set up diagnostic logging if enabled
   if (config.diagnosticLogging?.enabled) {
@@ -890,14 +1407,22 @@ async function createOAuthNamespace(
     }
   }
 
-  const silentAuth = new IframeSilentAuth(coreClient);
-  const popupAuth = new PopupAuth(coreClient);
+  const silentAuth = new IframeSilentAuth(coreClient, captureAuthentication);
+  const popupAuth = new PopupAuth(coreClient, captureAuthentication);
 
   return {
-    async buildAuthorizationUrl(options) {
+    async buildAuthorizationUrl(options = {}) {
+      const assertCurrent = captureAuthentication();
+      if (options.state !== undefined || options.nonce !== undefined)
+        throw new AuthrimError(
+          "configuration_error",
+          "State and nonce are managed by the SDK",
+        );
       const result = await coreClient.buildAuthorizationUrl({
         redirectUri: options.redirectUri,
         scope: options.scopes?.join(" "),
+        resource: options.resource,
+        audience: options.audience,
         prompt: options.prompt,
         loginHint: options.loginHint,
         maxAge: options.maxAge,
@@ -905,6 +1430,7 @@ async function createOAuthNamespace(
         exposeState: true,
       });
 
+      assertCurrent();
       return {
         url: result.url,
         state: result.state,
@@ -914,15 +1440,32 @@ async function createOAuthNamespace(
 
     async handleCallback(url: string) {
       try {
+        const assertCurrent = captureAuthentication();
         if (resolvedProfile === "cookie") {
-          throw cookieProfileTokenExchangeError();
+          const endpoint = config.serverSession?.callbackEndpoint;
+          if (!endpoint)
+            throw new AuthrimError(
+              "configuration_error",
+              "Configure the backend callback endpoint for cookie OAuth",
+            );
+          const target = new URL(endpoint, window.location.href);
+          assertSameOrigin(target.href);
+          const callback = new URL(url);
+          target.search = callback.search;
+          window.location.assign(target.href);
+          throw new AuthrimError(
+            "interaction_required",
+            "Completing OAuth on the backend",
+          );
         }
         await ensureBrowserDPoPPreflight(
           crypto,
           browserPublicClientMode,
           useDPoPTokenRequests,
         );
+        assertCurrent();
         const tokens = await coreClient.handleCallback(url);
+        assertCurrent();
         return success(tokenSetToResponse(tokens));
       } catch (error) {
         return failureFromParams({
@@ -965,6 +1508,7 @@ async function createOAuthNamespace(
               code: "AR005002",
               error: "silent_auth_failed",
               message: errorMessage,
+              cause: result.error,
               retryable: false,
               severity: "warn",
             });
@@ -1009,19 +1553,10 @@ async function createOAuthNamespace(
             useDPoPTokenRequests,
           );
           const tokens = await popupAuth.login({
-            redirectUri: options?.redirectUri,
+            redirectUri: options?.redirectUri ?? config.redirectUri,
             scope: options?.scopes?.join(" "),
             width: options?.popupFeatures?.width,
             height: options?.popupFeatures?.height,
-          });
-
-          emitter.emit("token:refreshed", {
-            session: {
-              id: "oauth-session",
-              userId: "unknown",
-              createdAt: new Date().toISOString(),
-              expiresAt: new Date(tokens.expiresAt * 1000).toISOString(),
-            },
           });
 
           return success(tokenSetToResponse(tokens));
@@ -1315,9 +1850,7 @@ function resolveBrowserPublicClientMode(
 }
 
 function shouldUseDPoPTokenRequests(config: AuthrimConfig): boolean {
-  if (resolveWebSdkProfile(config) === "cookie") {
-    return config.browserRefreshTokenPolicy === "dpop_bound";
-  }
+  if (resolveWebSdkProfile(config) === "cookie") return false;
   const mode = resolveBrowserPublicClientMode(config);
   return mode === "strict" || config.browserRefreshTokenPolicy === "dpop_bound";
 }
@@ -1378,4 +1911,34 @@ function tokenSetToResponse(tokens: TokenSet): {
     expiresAt: tokens.expiresAt,
     scope: tokens.scope,
   };
+}
+
+function assertSameOrigin(url: string): void {
+  if (new URL(url, window.location.href).origin !== window.location.origin)
+    throw new AuthrimError(
+      "origin_not_allowed",
+      "Cookie session endpoints must be same-origin",
+    );
+}
+function assertTrustedRequestOrigin(url: string, config: AuthrimConfig): void {
+  const resources = config.resource ? [config.resource].flat() : [];
+  const origins = [
+    config.issuer,
+    ...resources,
+    ...(config.allowedOrigins ?? []),
+  ].flatMap((value) => {
+    try {
+      const parsed = new URL(value);
+      return ["http:", "https:"].includes(parsed.protocol)
+        ? [parsed.origin]
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  if (!origins.includes(new URL(url).origin))
+    throw new AuthrimError(
+      "origin_not_allowed",
+      "Configure resource or allowedOrigins before sending credentials",
+    );
 }

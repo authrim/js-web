@@ -30,11 +30,18 @@ import {
   type AuthenticatorTransportType,
 } from "@authrim/core";
 import type {
+  FlowRuntimeSession,
+  FlowAuthenticationContext,
+} from "@authrim/core";
+import type {
   AuthResultWithTokens,
   DirectAuthArtifactResponse,
   TokenOrSessionResult,
 } from "./protocol.js";
-import { requireDirectAuthArtifactResponse } from "./protocol.js";
+import {
+  directAuthResponseError,
+  requireDirectAuthArtifactResponse,
+} from "./protocol.js";
 import {
   getAuthrimCode,
   mapSeverity,
@@ -63,6 +70,8 @@ const ENDPOINTS = {
  * Passkey authentication options
  */
 export interface PasskeyAuthOptions {
+  flow?: FlowRuntimeSession;
+  scopes?: string[];
   /** Authrim IdP URL */
   issuer: string;
   /** OAuth client ID */
@@ -75,6 +84,7 @@ export interface PasskeyAuthOptions {
   exchangeToken: (
     directAuthArtifact: string,
     codeVerifier: string,
+    flowContext?: FlowAuthenticationContext,
   ) => Promise<TokenOrSessionResult>;
 }
 
@@ -82,8 +92,10 @@ export interface PasskeyAuthOptions {
  * Passkey authentication implementation
  */
 export class PasskeyAuthImpl implements PasskeyAuth {
+  private readonly flow?: FlowRuntimeSession;
   private readonly issuer: string;
   private readonly clientId: string;
+  private readonly scope?: string;
   private readonly http: HttpClient;
   private readonly pkce: PKCEHelper;
   private readonly exchangeToken: PasskeyAuthOptions["exchangeToken"];
@@ -93,8 +105,10 @@ export class PasskeyAuthImpl implements PasskeyAuth {
   private conditionalAbortController: AbortController | null = null;
 
   constructor(options: PasskeyAuthOptions) {
+    this.flow = options.flow;
     this.issuer = options.issuer;
     this.clientId = options.clientId;
+    this.scope = options.scopes?.join(" ");
     this.http = options.http;
     this.pkce = new PKCEHelper(options.crypto);
     this.exchangeToken = options.exchangeToken;
@@ -167,6 +181,7 @@ export class PasskeyAuthImpl implements PasskeyAuth {
     let codeVerifier = "";
 
     try {
+      const flowContext = await this.flow?.prepare("passkey", "login");
       // Generate PKCE pair
       const pkce = await this.pkce.generatePKCE();
       codeVerifier = pkce.codeVerifier;
@@ -175,23 +190,33 @@ export class PasskeyAuthImpl implements PasskeyAuth {
       // Start login - get WebAuthn options from server
       const startRequest: PasskeyLoginStartRequest & { channel: "browser" } = {
         client_id: this.clientId,
+        ...(this.scope && { scope: this.scope }),
         code_challenge: codeChallenge,
         code_challenge_method: "S256",
         channel: "browser",
+        human_verification_response: options?.humanVerificationResponse,
+        ...(flowContext?.authorizationChallengeId && {
+          authorization_challenge_id: flowContext.authorizationChallengeId,
+        }),
       };
 
       const startResponse = await this.http.fetch<PasskeyLoginStartResponse>(
         `${this.issuer}${ENDPOINTS.PASSKEY_LOGIN_START}`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(flowContext && {
+              "X-Authrim-Interaction-Id": flowContext.interactionId,
+            }),
+          },
           body: JSON.stringify(startRequest),
         },
       );
 
       if (!startResponse.ok || !startResponse.data) {
-        throw new AuthrimError(
-          "network_error",
+        throw directAuthResponseError(
+          startResponse,
           "Failed to start passkey login",
         );
       }
@@ -282,28 +307,35 @@ export class PasskeyAuthImpl implements PasskeyAuth {
       // Convert credential to JSON format
       const credentialJSON = assertionResponseToJSON(credential);
 
+      if (flowContext) await this.flow!.assertCurrent(flowContext);
       // Finish login - verify credential with server
-      const finishRequest: PasskeyLoginFinishRequest & { channel: "browser" } = {
-        challenge_id,
-        credential: credentialJSON,
-        code_verifier: codeVerifier,
-        channel: "browser",
-      };
+      const finishRequest: PasskeyLoginFinishRequest & { channel: "browser" } =
+        {
+          challenge_id,
+          credential: credentialJSON,
+          code_verifier: codeVerifier,
+          channel: "browser",
+          ...(flowContext?.authorizationChallengeId && {
+            authorization_challenge_id: flowContext.authorizationChallengeId,
+          }),
+        };
 
       const finishResponse = await this.http.fetch<
         PasskeyLoginFinishResponse & DirectAuthArtifactResponse
-      >(
-        `${this.issuer}${ENDPOINTS.PASSKEY_LOGIN_FINISH}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(finishRequest),
+      >(`${this.issuer}${ENDPOINTS.PASSKEY_LOGIN_FINISH}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(flowContext && {
+            "X-Authrim-Interaction-Id": flowContext.interactionId,
+          }),
         },
-      );
+        body: JSON.stringify(finishRequest),
+      });
 
       if (!finishResponse.ok || !finishResponse.data) {
-        throw new AuthrimError(
-          "passkey_invalid_credential",
+        throw directAuthResponseError(
+          finishResponse,
           "Failed to verify passkey",
         );
       }
@@ -312,10 +344,13 @@ export class PasskeyAuthImpl implements PasskeyAuth {
       const { direct_auth_artifact } = requireDirectAuthArtifactResponse(
         finishResponse.data,
       );
-      const result = await this.exchangeToken(
-        direct_auth_artifact,
-        codeVerifier,
-      );
+      const result = flowContext
+        ? await this.exchangeToken(
+            direct_auth_artifact,
+            codeVerifier,
+            flowContext,
+          )
+        : await this.exchangeToken(direct_auth_artifact, codeVerifier);
 
       // P2: codeVerifier を明示的にクリア
       codeVerifier = "";
@@ -333,6 +368,7 @@ export class PasskeyAuthImpl implements PasskeyAuth {
         message: error instanceof Error ? error.message : String(error),
       });
 
+      if (this.flow && error instanceof AuthrimError) throw error;
       if (error instanceof AuthrimError) {
         const errorCode = normalizePasskeyErrorCode(error.code);
         return {
@@ -389,6 +425,7 @@ export class PasskeyAuthImpl implements PasskeyAuth {
     let codeVerifier = "";
 
     try {
+      const flowContext = await this.flow?.prepare("passkey", "registration");
       // Generate PKCE pair
       const pkce = await this.pkce.generatePKCE();
       codeVerifier = pkce.codeVerifier;
@@ -397,11 +434,17 @@ export class PasskeyAuthImpl implements PasskeyAuth {
       // Start signup - get WebAuthn creation options from server
       const startRequest: PasskeySignupStartRequest & { channel: "browser" } = {
         client_id: this.clientId,
+        ...(this.scope && { scope: this.scope }),
         email: options.email,
         display_name: options.displayName,
+        custom_fields: options.customFields,
+        human_verification_response: options.humanVerificationResponse,
         code_challenge: codeChallenge,
         code_challenge_method: "S256",
         channel: "browser",
+        ...(flowContext?.authorizationChallengeId && {
+          authorization_challenge_id: flowContext.authorizationChallengeId,
+        }),
         authenticator_type: options.authenticatorType,
         resident_key: options.residentKey,
         user_verification: options.userVerification,
@@ -411,14 +454,19 @@ export class PasskeyAuthImpl implements PasskeyAuth {
         `${this.issuer}${ENDPOINTS.PASSKEY_SIGNUP_START}`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(flowContext && {
+              "X-Authrim-Interaction-Id": flowContext.interactionId,
+            }),
+          },
           body: JSON.stringify(startRequest),
         },
       );
 
       if (!startResponse.ok || !startResponse.data) {
-        throw new AuthrimError(
-          "network_error",
+        throw directAuthResponseError(
+          startResponse,
           "Failed to start passkey signup",
         );
       }
@@ -482,28 +530,35 @@ export class PasskeyAuthImpl implements PasskeyAuth {
       // Convert credential to JSON format
       const credentialJSON = attestationResponseToJSON(credential);
 
+      if (flowContext) await this.flow!.assertCurrent(flowContext);
       // Finish signup - register credential with server
-      const finishRequest: PasskeySignupFinishRequest & { channel: "browser" } = {
-        challenge_id,
-        credential: credentialJSON,
-        code_verifier: codeVerifier,
-        channel: "browser",
-      };
+      const finishRequest: PasskeySignupFinishRequest & { channel: "browser" } =
+        {
+          challenge_id,
+          credential: credentialJSON,
+          code_verifier: codeVerifier,
+          channel: "browser",
+          ...(flowContext?.authorizationChallengeId && {
+            authorization_challenge_id: flowContext.authorizationChallengeId,
+          }),
+        };
 
       const finishResponse = await this.http.fetch<
         PasskeySignupFinishResponse & DirectAuthArtifactResponse
-      >(
-        `${this.issuer}${ENDPOINTS.PASSKEY_SIGNUP_FINISH}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(finishRequest),
+      >(`${this.issuer}${ENDPOINTS.PASSKEY_SIGNUP_FINISH}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(flowContext && {
+            "X-Authrim-Interaction-Id": flowContext.interactionId,
+          }),
         },
-      );
+        body: JSON.stringify(finishRequest),
+      });
 
       if (!finishResponse.ok || !finishResponse.data) {
-        throw new AuthrimError(
-          "passkey_invalid_credential",
+        throw directAuthResponseError(
+          finishResponse,
           "Failed to register passkey",
         );
       }
@@ -512,10 +567,13 @@ export class PasskeyAuthImpl implements PasskeyAuth {
       const { direct_auth_artifact } = requireDirectAuthArtifactResponse(
         finishResponse.data,
       );
-      const result = await this.exchangeToken(
-        direct_auth_artifact,
-        codeVerifier,
-      );
+      const result = flowContext
+        ? await this.exchangeToken(
+            direct_auth_artifact,
+            codeVerifier,
+            flowContext,
+          )
+        : await this.exchangeToken(direct_auth_artifact, codeVerifier);
 
       // P2: codeVerifier を明示的にクリア
       codeVerifier = "";
@@ -533,6 +591,7 @@ export class PasskeyAuthImpl implements PasskeyAuth {
         message: error instanceof Error ? error.message : String(error),
       });
 
+      if (this.flow && error instanceof AuthrimError) throw error;
       if (error instanceof AuthrimError) {
         const errorCode = normalizePasskeyErrorCode(error.code);
         return {
@@ -594,8 +653,8 @@ export class PasskeyAuthImpl implements PasskeyAuth {
     );
 
     if (!startResponse.ok || !startResponse.data) {
-      throw new AuthrimError(
-        "network_error",
+      throw directAuthResponseError(
+        startResponse,
         "Failed to start passkey registration",
       );
     }
@@ -645,8 +704,8 @@ export class PasskeyAuthImpl implements PasskeyAuth {
     });
 
     if (!finishResponse.ok || !finishResponse.data) {
-      throw new AuthrimError(
-        "passkey_invalid_credential",
+      throw directAuthResponseError(
+        finishResponse,
         "Failed to register passkey",
       );
     }

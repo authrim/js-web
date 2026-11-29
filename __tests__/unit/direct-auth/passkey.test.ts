@@ -370,7 +370,7 @@ describe('PasskeyAuthImpl', () => {
       expect(mockExchangeToken).not.toHaveBeenCalled();
     });
 
-    it('should handle network error in start request', async () => {
+    it('should preserve an HTTP service failure in the start request', async () => {
       const mockResponse: HttpResponse<unknown> = {
         ok: false,
         status: 500,
@@ -391,7 +391,7 @@ describe('PasskeyAuthImpl', () => {
       const result = await testPasskey.login();
 
       expect(result.success).toBe(false);
-      expect(result.error?.error).toBe('network_error');
+      expect(result.error?.error).toBe('temporarily_unavailable');
     });
 
     it('should handle AbortError from WebAuthn', async () => {
@@ -550,7 +550,7 @@ describe('PasskeyAuthImpl', () => {
         status: 400,
         statusText: 'Bad Request',
         headers: {},
-        data: null,
+        data: { error: 'invalid_grant', error_description: 'Passkey assertion was rejected' },
       };
 
       vi.mocked(mockHttp.fetch)
@@ -571,7 +571,7 @@ describe('PasskeyAuthImpl', () => {
       const result = await testPasskey.login();
 
       expect(result.success).toBe(false);
-      expect(result.error?.error).toBe('passkey_invalid_credential');
+      expect(result.error?.error).toBe('invalid_grant');
     });
   });
 

@@ -79,6 +79,17 @@ export type {
 
 // Re-export commonly used types from @authrim/core
 export type {
+  FlowRuntimeView,
+  FlowRuntimeInput,
+  FlowRuntimeScreen,
+  FlowRuntimeScreenField,
+  FlowRuntimeConsentPolicyContent,
+  FlowRuntimeConsentPolicyItem,
+  FlowRuntimeStep,
+  FlowRuntimeContract,
+  FlowRuntimeCancelResponse,
+} from "@authrim/core";
+export type {
   // Auth types
   Session,
   User,
@@ -276,3 +287,13 @@ export type {
   DiagnosticLogEntry,
   DiagnosticLoggerOptions,
 } from "./debug/diagnostic-logger.js";
+
+export type {
+  AuthorizationClaims,
+  AuthorizationSnapshot,
+  AuthorizationSource,
+  AuthorizationDecision,
+  AuthorizationBatchResult,
+  PermissionInput,
+  SecurityProfile,
+} from "@authrim/core";

@@ -5,6 +5,8 @@
  * This is the boundary between internal implementation and public API
  */
 
+import { AuthrimError, getErrorMeta } from "@authrim/core";
+
 import type {
   AuthResult,
   DirectAuthError,
@@ -62,6 +64,65 @@ export function failureFromParams<T>(params: {
   severity?: "info" | "warn" | "error" | "critical";
   cause?: unknown;
 }): AuthResponse<T> {
+  if (params.cause instanceof AuthrimError) {
+    const error = params.cause;
+    const meta = getErrorMeta(error.code);
+    return {
+      data: null,
+      error: {
+        code:
+          typeof error.details?.serverCode === "string"
+            ? error.details.serverCode
+            : error.code,
+        error:
+          typeof error.details?.originalError === "string"
+            ? error.details.originalError
+            : typeof error.details?.error === "string"
+              ? error.details.error
+              : error.code,
+        message: error.message,
+        retryable: meta.retryable,
+        severity:
+          meta.severity === "fatal"
+            ? "critical"
+            : meta.severity === "warning"
+              ? "warn"
+              : "error",
+        status:
+          typeof error.details?.httpStatus === "number"
+            ? error.details.httpStatus
+            : typeof error.details?.status === "number"
+              ? error.details.status
+              : undefined,
+        errorUri: error.errorUri,
+        field:
+          typeof error.details?.field === "string"
+            ? error.details.field
+            : undefined,
+        problem:
+          typeof error.details?.problem === "string"
+            ? error.details.problem
+            : undefined,
+        category:
+          typeof error.details?.category === "string"
+            ? error.details.category
+            : undefined,
+        action:
+          typeof error.details?.action === "string"
+            ? error.details.action
+            : undefined,
+        interactionId:
+          typeof error.details?.interactionId === "string"
+            ? error.details.interactionId
+            : undefined,
+        retryAfterMs:
+          typeof error.details?.retryAfterMs === "number"
+            ? error.details.retryAfterMs
+            : meta.retryAfterMs,
+        cause: error,
+      },
+    };
+  }
   return {
     data: null,
     error: {

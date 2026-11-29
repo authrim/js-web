@@ -57,7 +57,10 @@ export class IframeSilentAuth {
   /** P1: エントリの TTL（ms）- デフォルトタイムアウトの2倍 */
   private static readonly ATTEMPT_STATE_TTL_MS = 20000;
 
-  constructor(private readonly client: AuthrimClient) {}
+  constructor(
+    private readonly client: AuthrimClient,
+    private readonly captureAuthentication?: () => () => void,
+  ) {}
 
   /**
    * P0/P1: attemptState の上限を超えたら古い/期限切れを優先削除
@@ -88,6 +91,7 @@ export class IframeSilentAuth {
    * @returns Result with tokens or error
    */
   async check(options: IframeSilentAuthOptions): Promise<SilentAuthResult> {
+    const assertCurrent = this.captureAuthentication?.() ?? (() => {});
     const timeout = options.timeout ?? 10000;
 
     // P0: attemptId で試行を関連付け（state は露出しない）
@@ -104,8 +108,9 @@ export class IframeSilentAuth {
       extraParams["id_token_hint"] = options.idTokenHint;
     }
 
-    const { url } = await this.client.buildAuthorizationUrl({
+    const { url, state } = await this.client.buildAuthorizationUrl({
       redirectUri: options.redirectUri,
+      exposeState: true,
       scope: options.scope,
       prompt: "none",
       loginHint: options.loginHint,
@@ -115,7 +120,7 @@ export class IframeSilentAuth {
     // P0: URL から state を抽出し、attemptId とマッピング（インスタンス内部のみ）
     // P1: TTL 対応で createdAt を記録
     const authUrl = new URL(url);
-    const expectedState = authUrl.searchParams.get("state");
+    const expectedState = state ?? authUrl.searchParams.get("state");
     if (expectedState) {
       this.attemptState.set(attemptId, {
         state: expectedState,
@@ -126,6 +131,7 @@ export class IframeSilentAuth {
     // P0: redirect_uri は変更しない（OAuth 厳格一致のため）
     // attemptId と parentOrigin は window.name に載せる
 
+    assertCurrent();
     return new Promise((resolve) => {
       // P0: body 存在チェック（head 実行時対策）
       if (!document.body) {
@@ -200,7 +206,10 @@ export class IframeSilentAuth {
               "https://dummy.local",
             );
             const receivedState = callbackUrlObj.searchParams.get("state");
-            if (receivedState !== storedState) {
+            if (
+              !callbackUrlObj.searchParams.has("response") &&
+              receivedState !== storedState
+            ) {
               cleanup();
               resolve({
                 success: false,
@@ -266,7 +275,12 @@ export class IframeSilentAuth {
         }
 
         try {
-          const tokens = await this.client.handleCallback(event.data.url);
+          assertCurrent();
+          const tokens = await this.client.handleCallback(
+            event.data.url,
+            storedState,
+          );
+          assertCurrent();
           resolve({ success: true, tokens });
         } catch (error) {
           resolve({

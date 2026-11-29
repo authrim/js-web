@@ -10,6 +10,9 @@
  * List of sensitive field names that should be masked
  */
 const SENSITIVE_FIELDS = new Set([
+  "human_verification_response",
+  "humanVerificationResponse",
+  "cf_turnstile_response",
   "code_verifier",
   "codeVerifier",
   "code",
@@ -70,7 +73,9 @@ export function sanitizeForLogging<T extends Record<string, unknown>>(
   for (const key of Object.keys(sanitized)) {
     const value = sanitized[key];
 
-    if (fieldsToMask.has(key) && typeof value === "string") {
+    if ((key === "custom_fields" || key === "customFields") && value != null) {
+      (sanitized as Record<string, unknown>)[key] = "[REDACTED]";
+    } else if (fieldsToMask.has(key) && typeof value === "string") {
       (sanitized as Record<string, unknown>)[key] = maskValue(value);
     } else if (
       typeof value === "object" &&

@@ -1,7 +1,7 @@
 {
   "name": "@authrim/web",
   "packageManager": "pnpm@9.15.0",
-  "version": "0.1.29",
+  "version": "0.2.0",
   "description": "Browser implementation for Authrim SDK",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -20,20 +20,25 @@
   "files": [
     "dist",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "MIGRATION.md",
+    "examples/service-flow"
   ],
   "sideEffects": false,
   "scripts": {
     "build": "tsup",
     "dev": "tsup --watch",
-    "test": "vitest run",
+    "test": "pnpm test:unit && pnpm test:contract",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src --ext .ts",
     "format": "prettier --write src",
     "format:check": "prettier --check src",
     "clean": "rm -rf dist coverage",
-    "prepublishOnly": "pnpm run clean && pnpm run build && pnpm run typecheck && pnpm run test"
+    "prepublishOnly": "pnpm run clean && pnpm run build && pnpm run typecheck && pnpm run test",
+    "test:unit": "vitest run",
+    "test:contract": "vitest run --config vitest.contract.config.ts",
+    "pretest": "pnpm --filter @authrim/core build"
   },
   "keywords": [
     "auth",
@@ -63,7 +68,7 @@
     "url": "https://github.com/authrim/js-web/issues"
   },
   "dependencies": {
-    "@authrim/core": "^0.1.18"
+    "@authrim/core": "workspace:^"
   },
   "devDependencies": {
     "@types/jsdom": "^27.0.0",
@@ -73,10 +78,11 @@
     "prettier": "^3.2.0",
     "tsup": "^8.0.0",
     "typescript": "^5.3.0",
-    "vitest": "^1.2.0"
+    "vitest": "^4.0.17",
+    "vite": "^7.3.1"
   },
   "peerDependencies": {
-    "@authrim/core": ">=0.1.18"
+    "@authrim/core": ">=0.2.3 <0.3.0"
   },
   "engines": {
     "node": ">=18"

@@ -5,6 +5,7 @@
  * Web Storage persistence is explicit opt-in only.
  */
 
+import { AuthrimError } from "@authrim/core";
 import type { AuthrimStorage } from "@authrim/core";
 
 /**
@@ -56,6 +57,16 @@ class MemoryStorage implements AuthrimStorage {
  * Browser Storage wrapper (sessionStorage / localStorage)
  */
 class WebStorage implements AuthrimStorage {
+  async withLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    if (this.storage !== localStorage) return operation();
+    if (!navigator.locks)
+      throw new AuthrimError(
+        "configuration_error",
+        "Shared refresh-token storage requires Web Locks; use memory or sessionStorage",
+      );
+    return navigator.locks.request(`${this.prefix}:${key}:refresh`, operation);
+  }
+
   constructor(
     private readonly storage: Storage,
     private readonly prefix: string,

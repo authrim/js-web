@@ -120,6 +120,20 @@ export class BrowserCryptoProvider implements CryptoProvider {
   async generateDPoPKeyPair(
     algorithm: DPoPAlgorithm = "ES256",
   ): Promise<DPoPKeyPair> {
+    if (globalThis.navigator?.locks) {
+      return navigator.locks.request(
+        `authrim-dpop:${this.getDPoPStoreKey()}`,
+        async () =>
+          (await this.getDPoPKeyPair()) ??
+          this.generateStoredDPoPKeyPair(algorithm),
+      );
+    }
+    return this.generateStoredDPoPKeyPair(algorithm);
+  }
+
+  private async generateStoredDPoPKeyPair(
+    algorithm: DPoPAlgorithm,
+  ): Promise<DPoPKeyPair> {
     if (algorithm !== "ES256") {
       throw new Error(`Browser DPoP only supports ES256, got ${algorithm}`);
     }
@@ -200,7 +214,9 @@ export class BrowserCryptoProvider implements CryptoProvider {
 
     let keyPair: DPoPKeyPair;
     try {
-      keyPair = (await this.getDPoPKeyPair()) ?? (await this.generateDPoPKeyPair(algorithm));
+      keyPair =
+        (await this.getDPoPKeyPair()) ??
+        (await this.generateDPoPKeyPair(algorithm));
     } catch (error) {
       return {
         ok: false,
@@ -208,7 +224,8 @@ export class BrowserCryptoProvider implements CryptoProvider {
           error instanceof Error && error.message.includes("extractable")
             ? "private_key_extractable"
             : "key_generation_failed",
-        message: error instanceof Error ? error.message : "DPoP key generation failed",
+        message:
+          error instanceof Error ? error.message : "DPoP key generation failed",
       };
     }
 
@@ -231,12 +248,17 @@ export class BrowserCryptoProvider implements CryptoProvider {
           message: "DPoP key could not be reloaded after persistence",
         };
       }
-      await reloaded.sign(new TextEncoder().encode("authrim-dpop-reload-preflight"));
+      await reloaded.sign(
+        new TextEncoder().encode("authrim-dpop-reload-preflight"),
+      );
     } catch (error) {
       return {
         ok: false,
         reason: "persistence_failed",
-        message: error instanceof Error ? error.message : "DPoP persistence check failed",
+        message:
+          error instanceof Error
+            ? error.message
+            : "DPoP persistence check failed",
       };
     }
 
@@ -266,7 +288,9 @@ export class BrowserCryptoProvider implements CryptoProvider {
   }
 
   private getDPoPStoreKey(): string {
-    const issuer = this.issuer ? this.issuer.replace(/\/+$/, "") : "default-issuer";
+    const issuer = this.issuer
+      ? this.issuer.replace(/\/+$/, "")
+      : "default-issuer";
     const clientId = this.clientId ?? "default-client";
     const tenantId = this.tenantId ?? "default-tenant";
     // Scope by the full issuer, client_id, and tenant id. The full issuer avoids
@@ -287,7 +311,8 @@ export class BrowserCryptoProvider implements CryptoProvider {
         }
       };
       request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error ?? new Error("Failed to open DPoP key DB"));
+      request.onerror = () =>
+        reject(request.error ?? new Error("Failed to open DPoP key DB"));
     });
   }
 
@@ -304,7 +329,8 @@ export class BrowserCryptoProvider implements CryptoProvider {
 
       return await new Promise<T>((resolve, reject) => {
         request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error ?? new Error("IndexedDB operation failed"));
+        request.onerror = () =>
+          reject(request.error ?? new Error("IndexedDB operation failed"));
       });
     } finally {
       db.close();
@@ -312,8 +338,12 @@ export class BrowserCryptoProvider implements CryptoProvider {
   }
 
   private async getStoredDPoPKeyPair(): Promise<StoredDPoPKeyPair | null> {
-    const stored = await this.withDPoPStore<StoredDPoPKeyPair | undefined>("readonly", (store) =>
-      store.get(this.getDPoPStoreKey()) as IDBRequest<StoredDPoPKeyPair | undefined>,
+    const stored = await this.withDPoPStore<StoredDPoPKeyPair | undefined>(
+      "readonly",
+      (store) =>
+        store.get(this.getDPoPStoreKey()) as IDBRequest<
+          StoredDPoPKeyPair | undefined
+        >,
     );
     return stored ?? null;
   }
@@ -325,8 +355,9 @@ export class BrowserCryptoProvider implements CryptoProvider {
   }
 
   private async deleteStoredDPoPKeyPair(): Promise<void> {
-    await this.withDPoPStore<undefined>("readwrite", (store) =>
-      store.delete(this.getDPoPStoreKey()) as IDBRequest<undefined>,
+    await this.withDPoPStore<undefined>(
+      "readwrite",
+      (store) => store.delete(this.getDPoPStoreKey()) as IDBRequest<undefined>,
     );
   }
 

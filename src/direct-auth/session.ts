@@ -1,3 +1,8 @@
+import {
+  directAuthResponseError,
+  requireDirectAuthArtifactResponse,
+} from "./protocol.js";
+import { normalizeSessionResponse } from "./normalize-session.js";
 /**
  * Session Management for Direct Auth
  *
@@ -12,17 +17,23 @@
 
 import {
   AuthrimError,
+  decodeJwt,
   type IDiagnosticLogger,
   type SessionAuth,
   type Session,
   type DirectAuthLogoutOptions,
   type User,
+  type AuthrimClient,
+  type FlowAuthenticationContext,
+  assertNoBrowserTokenMaterial,
+  tokenResponseToTokenSet,
 } from "@authrim/core";
 import type { BrowserHttpClient } from "../providers/http.js";
 import type {
   DirectAuthTokenRequestPhase1,
   DirectAuthTokenResponsePhase1,
   TokenOrSessionResult,
+  DirectAuthExchangeRecovery,
 } from "./protocol.js";
 
 /**
@@ -48,7 +59,14 @@ export interface SessionManagerOptions {
   /** OAuth client ID */
   clientId: string;
   /** HTTP client */
-  http: BrowserHttpClient;
+  http: Pick<BrowserHttpClient, "fetch">;
+  coreClient?: AuthrimClient;
+  scopes?: string[];
+  cookieSession?: {
+    exchangeEndpoint: string;
+    sessionEndpoint: string;
+    logoutEndpoint: string;
+  };
   /**
    * Access token storage policy.
    *
@@ -90,13 +108,28 @@ function getStorageKey(issuer: string, clientId: string): string {
 export class SessionAuthImpl implements SessionAuth {
   private readonly issuer: string;
   private readonly clientId: string;
-  private readonly http: BrowserHttpClient;
+  private readonly http: Pick<BrowserHttpClient, "fetch">;
+  private readonly coreClient?: AuthrimClient;
+  private readonly scopes?: string[];
+  private readonly cookieSession?: SessionManagerOptions["cookieSession"];
   private readonly storageKey: string;
   private readonly tokenStorage: "memory" | "sessionStorage";
   private readonly tokenRequestDPoP?: SessionManagerOptions["tokenRequestDPoP"];
   private diagnosticLogger: IDiagnosticLogger | null = null;
   private memoryToken: string | null = null;
   private memoryRefreshToken: string | null = null;
+
+  private generation = 0;
+  private logoutPromise: Promise<void> | null = null;
+  private readonly exchanges = new Set<Promise<unknown>>();
+
+  private assertCurrent(generation: number): void {
+    if (generation !== this.generation || this.logoutPromise)
+      throw new AuthrimError(
+        "invalid_state",
+        "Authentication was invalidated by sign-out",
+      );
+  }
 
   // Cached session
   private cachedSession: Session | null = null;
@@ -108,6 +141,9 @@ export class SessionAuthImpl implements SessionAuth {
     this.issuer = options.issuer;
     this.clientId = options.clientId;
     this.http = options.http;
+    this.coreClient = options.coreClient;
+    this.scopes = options.scopes;
+    this.cookieSession = options.cookieSession;
     this.storageKey = getStorageKey(options.issuer, options.clientId);
     this.tokenStorage = options.tokenStorage ?? "memory";
     this.tokenRequestDPoP = options.tokenRequestDPoP;
@@ -180,7 +216,22 @@ export class SessionAuthImpl implements SessionAuth {
     }
   }
 
-  private storeTokenResponse(tokenResponse: DirectAuthTokenResponsePhase1): void {
+  async storeTokenResponse(
+    tokenResponse: DirectAuthTokenResponsePhase1,
+    context?: { generation: number; sharedGeneration: string | null },
+  ): Promise<void> {
+    if (this.cookieSession)
+      throw new AuthrimError(
+        "configuration_error",
+        "Cookie sessions cannot contain browser tokens",
+      );
+    if (this.coreClient) {
+      await this.coreClient.token.setTokens(
+        tokenResponseToTokenSet(tokenResponse),
+        context,
+      );
+      return;
+    }
     if (tokenResponse.access_token) {
       this.storeToken(tokenResponse.access_token);
     }
@@ -194,8 +245,12 @@ export class SessionAuthImpl implements SessionAuth {
    *
    * @internal
    */
-  setAccessToken(token: string): void {
-    this.storeToken(token);
+  async setAccessToken(token: string): Promise<void> {
+    await this.storeTokenResponse({
+      access_token: token,
+      token_type: "DPoP",
+      expires_in: 0,
+    });
   }
 
   /**
@@ -220,11 +275,100 @@ export class SessionAuthImpl implements SessionAuth {
    * Uses Authorization header with stored token for cross-domain compatibility.
    */
   async get(): Promise<Session | null> {
+    if (this.logoutPromise) return null;
+    const generation = this.generation;
     // Check cache
     if (this.cachedSession && Date.now() < this.sessionCacheExpiry) {
       return this.cachedSession;
     }
 
+    if (this.cookieSession) {
+      const response = await this.http.fetch<{
+        session?: Session;
+        user?: User;
+      }>(this.cookieSession.sessionEndpoint, {
+        method: "GET",
+        credentials: "same-origin",
+      });
+      this.assertCurrent(generation);
+      assertNoBrowserTokenMaterial(response.data, "Cookie session");
+      if (response.status === 401) {
+        this.clearCache();
+        return null;
+      }
+      if (!response.ok)
+        throw new AuthrimError(
+          "session_check_failed",
+          "Session request failed",
+          { details: { status: response.status } },
+        );
+      const normalized = normalizeSessionResponse(response.data);
+      this.cachedSession = normalized.session;
+      this.cachedUser = normalized.user;
+      this.sessionCacheExpiry = Date.now() + this.SESSION_CACHE_TTL;
+      return this.cachedSession;
+    }
+    if (this.coreClient) {
+      const coreClient = this.coreClient;
+      const tokens = await coreClient.token.getTokens();
+      if (!tokens) {
+        this.clearCache();
+        return null;
+      }
+      const user = await this.coreClient.getUser().catch(async (error) => {
+        this.assertCurrent(generation);
+        if (
+          error instanceof AuthrimError &&
+          (error.details?.status === 401 || error.details?.httpStatus === 401)
+        ) {
+          if (!(await coreClient.token.clearIfCurrent(tokens.accessToken)))
+            throw new AuthrimError(
+              "invalid_state",
+              "UserInfo belongs to an earlier authentication",
+            );
+          this.clearCache();
+          return null;
+        }
+        throw error;
+      });
+      if (!user) return null;
+      this.assertCurrent(generation);
+      const current = await this.coreClient.token.getTokens();
+      this.assertCurrent(generation);
+      if (!current || typeof user.sub !== "string" || !user.sub)
+        throw new AuthrimError(
+          "invalid_response",
+          "Missing authenticated UserInfo subject",
+        );
+      let claims: Record<string, unknown> = {};
+      try {
+        claims = decodeJwt(current.accessToken).payload;
+      } catch {
+        /* Opaque OAuth tokens have no local claims. */
+      }
+      if (typeof claims.sub === "string" && claims.sub !== user.sub)
+        throw new AuthrimError(
+          "invalid_response",
+          "UserInfo belongs to a different token subject",
+        );
+      this.cachedUser = {
+        ...user,
+        id: user.sub,
+        emailVerified: user.email_verified,
+      };
+      this.cachedSession = {
+        userId: user.sub,
+        createdAt: new Date(
+          typeof claims.iat === "number" ? claims.iat * 1000 : Date.now(),
+        ).toISOString(),
+        expiresAt: new Date(current.expiresAt * 1000).toISOString(),
+      };
+      this.sessionCacheExpiry = Math.min(
+        Date.now() + this.SESSION_CACHE_TTL,
+        current.expiresAt * 1000,
+      );
+      return this.cachedSession;
+    }
     // Get stored token
     const token = this.getStoredToken();
     if (!token) {
@@ -243,22 +387,27 @@ export class SessionAuthImpl implements SessionAuth {
         },
       });
 
+      this.assertCurrent(generation);
       if (!response.ok || !response.data?.session) {
         // Token might be invalid or expired
         if (response.status === 401) {
           this.removeStoredToken();
+          this.clearCache();
+          return null;
         }
-        this.clearCache();
-        return null;
+        throw new AuthrimError(
+          "session_check_failed",
+          "Session request failed",
+          { details: { status: response.status } },
+        );
       }
 
-      // Cache the session
-      this.cachedSession = response.data.session;
-      this.cachedUser = response.data.user;
+      const normalized = normalizeSessionResponse(response.data);
+      this.cachedSession = normalized.session;
+      this.cachedUser = normalized.user;
       this.sessionCacheExpiry = Date.now() + this.SESSION_CACHE_TTL;
-
-      return response.data.session;
-    } catch {
+      return this.cachedSession;
+    } catch (error) {
       this.clearCache();
       return null;
     }
@@ -300,7 +449,48 @@ export class SessionAuthImpl implements SessionAuth {
    * Clears stored token and notifies server.
    */
   async logout(options?: DirectAuthLogoutOptions): Promise<void> {
-    const token = this.getStoredToken();
+    if (this.logoutPromise) return this.logoutPromise;
+    this.generation++;
+    const task = this.logoutAfterExchanges(options);
+    this.logoutPromise = task;
+    this.clearCache();
+    try {
+      await task;
+    } finally {
+      this.removeStoredToken();
+      this.clearCache();
+      this.logoutPromise = null;
+    }
+  }
+
+  private async logoutAfterExchanges(
+    options?: DirectAuthLogoutOptions,
+  ): Promise<void> {
+    // A delayed Cookie response must land before logout revokes its session and clears it.
+    await Promise.allSettled([...this.exchanges]);
+    if (this.cookieSession) {
+      const response = await this.http.fetch(
+        this.cookieSession.logoutEndpoint,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({
+            revoke_tokens: options?.revokeTokens,
+            logout_scope: options?.logoutScope,
+          }),
+        },
+      );
+      if (!response.ok)
+        throw new AuthrimError("session_check_failed", "Cookie logout failed", {
+          details: { status: response.status },
+        });
+      this.clearCache();
+      return;
+    }
+    const token = this.coreClient
+      ? (await this.coreClient.token.getTokens())?.accessToken
+      : this.getStoredToken();
 
     // Notify server if we have a token
     if (token) {
@@ -334,6 +524,7 @@ export class SessionAuthImpl implements SessionAuth {
     }
 
     // Clear stored token
+    await this.coreClient?.token.clear();
     this.removeStoredToken();
 
     // Clear cache
@@ -351,12 +542,258 @@ export class SessionAuthImpl implements SessionAuth {
    * This is used internally by auth methods after successful authentication.
    * Stores access_token in memory for subsequent requests.
    */
-  async exchangeToken(
+  exchangeToken(
     directAuthArtifact: string,
     codeVerifier: string,
     requestRefreshToken?: boolean,
     providerId?: string,
+    flowContext?: FlowAuthenticationContext,
+    recovery?: DirectAuthExchangeRecovery,
   ): Promise<TokenOrSessionResult> {
+    try {
+      this.assertCurrent(this.generation);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const task = this.exchangeTokenForGeneration(
+      this.generation,
+      directAuthArtifact,
+      codeVerifier,
+      requestRefreshToken,
+      providerId,
+      flowContext,
+      recovery,
+    );
+    this.exchanges.add(task);
+    void task.then(
+      () => this.exchanges.delete(task),
+      () => this.exchanges.delete(task),
+    );
+    return task;
+  }
+
+  /** Both handoff modes use the same cookie/token storage and logout ordering. */
+  exchangeHandoff(
+    handoffToken: string,
+    state: string,
+    codeVerifier: string,
+    codeChallenge: string,
+    flowContext?: FlowAuthenticationContext,
+  ): Promise<TokenOrSessionResult> {
+    const generation = this.generation;
+    const assertCurrent = () => this.assertCurrent(generation);
+    try {
+      assertCurrent();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const task = (async () => {
+      const authentication = this.cookieSession
+        ? undefined
+        : await this.coreClient?.token.captureAuthentication();
+      assertCurrent();
+      const endpoint =
+        this.cookieSession?.exchangeEndpoint ?? `${this.issuer}/handoff/verify`;
+      const response = await this.http.fetch<Record<string, unknown>>(
+        endpoint,
+        {
+          method: "POST",
+          credentials: this.cookieSession ? "same-origin" : undefined,
+          headers: {
+            "Content-Type": "application/json",
+            ...(flowContext
+              ? { "X-Authrim-Interaction-Id": flowContext.interactionId }
+              : {}),
+          },
+          body: JSON.stringify({
+            handoff_token: handoffToken,
+            state,
+            client_id: this.clientId,
+            ...(!this.cookieSession
+              ? {
+                  response_mode: "direct_auth",
+                  code_challenge: codeChallenge,
+                  code_challenge_method: "S256",
+                }
+              : {}),
+          }),
+        },
+      );
+      assertCurrent();
+      if (!response.ok)
+        throw directAuthResponseError(response, "Handoff exchange failed");
+      if (this.cookieSession) {
+        assertNoBrowserTokenMaterial(response.data, "Cookie handoff");
+        const result = await this.http.fetch<Record<string, unknown>>(
+          this.cookieSession.sessionEndpoint,
+          { method: "GET", credentials: "same-origin" },
+        );
+        assertCurrent();
+        assertNoBrowserTokenMaterial(result.data, "Cookie handoff session");
+        if (!result.ok)
+          throw directAuthResponseError(
+            result,
+            "Handoff session is unavailable",
+          );
+        const normalized = normalizeSessionResponse(result.data);
+        if (
+          !normalized.session ||
+          !normalized.user ||
+          normalized.session.data?.client_id !== this.clientId ||
+          (flowContext &&
+            normalized.session.data?.runtime_interaction_id !==
+              flowContext.interactionId)
+        )
+          throw new AuthrimError(
+            "invalid_response",
+            "Handoff session does not match this Flow",
+          );
+        this.cachedSession = normalized.session;
+        this.cachedUser = normalized.user;
+        this.sessionCacheExpiry = Date.now() + this.SESSION_CACHE_TTL;
+        return { session: normalized.session, user: normalized.user };
+      }
+      const artifact = requireDirectAuthArtifactResponse(response.data);
+      const providerId = response.data.provider_id;
+      if (typeof providerId !== "string" || !providerId)
+        throw new AuthrimError(
+          "invalid_response",
+          "Missing handoff provider binding",
+        );
+      const result = await this.exchangeTokenForGeneration(
+        generation,
+        artifact.direct_auth_artifact,
+        codeVerifier,
+        false,
+        providerId,
+        flowContext,
+        undefined,
+        authentication,
+      );
+      assertCurrent();
+      this.clearCache();
+      const session = await this.get();
+      const user = await this.getUser();
+      assertCurrent();
+      if (!session || !user)
+        throw new AuthrimError("invalid_response", "Missing handoff identity");
+      return { ...result, session, user };
+    })();
+    this.exchanges.add(task);
+    void task.then(
+      () => this.exchanges.delete(task),
+      () => this.exchanges.delete(task),
+    );
+    return task;
+  }
+
+  private async exchangeTokenForGeneration(
+    generation: number,
+    directAuthArtifact: string,
+    codeVerifier: string,
+    requestRefreshToken?: boolean,
+    providerId?: string,
+    flowContext?: FlowAuthenticationContext,
+    recovery?: DirectAuthExchangeRecovery,
+    authentication?: { generation: number; sharedGeneration: string | null },
+  ): Promise<TokenOrSessionResult> {
+    if (this.cookieSession) {
+      if (recovery) {
+        const existing = await this.http.fetch<Record<string, unknown>>(
+          this.cookieSession.sessionEndpoint,
+          {
+            method: "GET",
+            credentials: "same-origin",
+          },
+        );
+        this.assertCurrent(generation);
+        assertNoBrowserTokenMaterial(existing.data, "Cookie exchange recovery");
+        if (existing.ok) {
+          const normalized = normalizeSessionResponse(existing.data);
+          const data = normalized.session?.data;
+          if (
+            normalized.session &&
+            normalized.user &&
+            Date.parse(normalized.session.expiresAt) > Date.now() &&
+            data?.direct_auth_transaction_id === recovery.transactionId &&
+            data?.client_id === this.clientId &&
+            (!flowContext ||
+              data.runtime_interaction_id === flowContext.interactionId)
+          ) {
+            this.cachedSession = normalized.session;
+            this.cachedUser = normalized.user;
+            this.sessionCacheExpiry = Date.now() + this.SESSION_CACHE_TTL;
+            return { session: normalized.session, user: normalized.user };
+          }
+        } else if (existing.status !== 401) {
+          throw new AuthrimError(
+            "session_check_failed",
+            "Unable to recover cookie exchange",
+            { details: { httpStatus: existing.status } },
+          );
+        }
+      }
+      if (recovery?.recoveryOnly)
+        throw new AuthrimError(
+          "invalid_grant",
+          "No matching cookie session is available; request a new code",
+        );
+      const response = await this.http.fetch<{ session: Session; user: User }>(
+        this.cookieSession.exchangeEndpoint,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(flowContext && {
+              "X-Authrim-Interaction-Id": flowContext.interactionId,
+            }),
+          },
+          credentials: "same-origin",
+          body: JSON.stringify({
+            direct_auth_artifact: directAuthArtifact,
+            code_verifier: codeVerifier,
+            provider_id: providerId,
+            ...(flowContext && {
+              authorization_challenge_id: flowContext.authorizationChallengeId,
+              defer_authorization_continuation: true,
+            }),
+          }),
+        },
+      );
+      this.assertCurrent(generation);
+      assertNoBrowserTokenMaterial(response.data, "Cookie exchange");
+      if (!response.ok) {
+        const error = response.data as unknown as {
+          error?: string;
+          error_description?: string;
+          error_code?: string;
+        };
+        throw AuthrimError.fromOAuthError({
+          error: error?.error ?? "token_error",
+          error_description:
+            error?.error_description ?? "Failed to establish cookie session",
+          httpStatus: response.status,
+          publicCode: error?.error_code,
+        });
+      }
+      const normalized = normalizeSessionResponse(response.data);
+      if (!normalized.session || !normalized.user)
+        throw new AuthrimError(
+          "invalid_response",
+          "Missing cookie session or user",
+        );
+      this.cachedSession = normalized.session;
+      this.cachedUser = normalized.user;
+      this.sessionCacheExpiry = Date.now() + this.SESSION_CACHE_TTL;
+      return { session: normalized.session, user: normalized.user };
+    }
+    if (recovery?.recoveryOnly)
+      throw new AuthrimError(
+        "invalid_grant",
+        "The artifact expired; request a new code",
+      );
+    authentication ??= await this.coreClient?.token.captureAuthentication();
+    this.assertCurrent(generation);
     const request: DirectAuthTokenRequestPhase1 = {
       grant_type: "urn:authrim:params:oauth:grant-type:direct-auth-finish",
       direct_auth_artifact: directAuthArtifact,
@@ -377,9 +814,17 @@ export class SessionAuthImpl implements SessionAuth {
     if (request.provider_id) {
       body.set("provider_id", request.provider_id);
     }
-    if (requestRefreshToken) {
-      body.set("resource", this.clientId);
-    }
+    if (requestRefreshToken)
+      body.set(
+        "scope",
+        [
+          ...new Set([
+            ...(this.scopes ?? ["openid", "profile"]),
+            "offline_access",
+          ]),
+        ].join(" "),
+      );
+    else if (this.scopes) body.set("scope", this.scopes.join(" "));
 
     let response;
     const tokenEndpoint = `${this.issuer}${ENDPOINTS.TOKEN}`;
@@ -436,44 +881,24 @@ export class SessionAuthImpl implements SessionAuth {
           status: response.status,
         },
       });
-      // Handle specific error cases
-      if (response.status === 400) {
-        const errorData = response.data as unknown as {
-          error?: string;
-          error_description?: string;
-          error_uri?: string;
-        };
-
-        if (isDirectAuthDPoPBindingError(errorData?.error)) {
-          throw new AuthrimError(
-            errorData.error,
-            errorData.error_description || errorData.error,
-            {
-              errorUri: errorData.error_uri,
-              details: { originalError: errorData.error },
-            },
-          );
-        }
-
-        if (errorData?.error === "invalid_grant") {
-          throw new AuthrimError(
-            "auth_code_invalid",
-            errorData.error_description || "Invalid authorization code",
-          );
-        }
-
-        if (errorData?.error === "expired_token") {
-          throw new AuthrimError(
-            "auth_code_expired",
-            errorData.error_description || "Authorization code has expired",
-          );
-        }
-      }
-
-      throw new AuthrimError(
-        "token_error",
+      const error = directAuthResponseError(
+        response,
         "Failed to exchange authorization code for tokens",
       );
+      const original = error.details?.originalError ?? error.details?.error;
+      // Email exchange recovery uses these internal aliases; keep the original protocol details.
+      if (
+        response.status === 400 &&
+        (original === "invalid_grant" || original === "expired_token")
+      )
+        throw new AuthrimError(
+          original === "invalid_grant"
+            ? "auth_code_invalid"
+            : "auth_code_expired",
+          error.message,
+          { details: error.details, errorUri: error.errorUri },
+        );
+      throw error;
     }
 
     const tokenResponse = response.data;
@@ -485,7 +910,8 @@ export class SessionAuthImpl implements SessionAuth {
     });
 
     // Store browser token-session material according to the configured storage policy.
-    this.storeTokenResponse(tokenResponse);
+    this.assertCurrent(generation);
+    await this.storeTokenResponse(tokenResponse, authentication);
 
     return {
       tokens: tokenResponse,
@@ -499,6 +925,9 @@ export class SessionAuthImpl implements SessionAuth {
    * by default, sessionStorage only when explicitly configured.
    */
   async refreshAccessToken(): Promise<string | null> {
+    if (this.cookieSession) return null;
+    if (this.coreClient)
+      return (await this.coreClient.token.refresh()).accessToken;
     const refreshToken = this.getStoredRefreshToken();
     if (!refreshToken) {
       return null;
@@ -583,7 +1012,9 @@ export class SessionAuthImpl implements SessionAuth {
         },
       });
       const refreshErrorCode =
-        errorData?.error === "invalid_grant" ? "invalid_grant" : "refresh_error";
+        errorData?.error === "invalid_grant"
+          ? "invalid_grant"
+          : "refresh_error";
 
       throw new AuthrimError(
         refreshErrorCode,
@@ -597,7 +1028,7 @@ export class SessionAuthImpl implements SessionAuth {
       );
     }
 
-    this.storeTokenResponse(response.data);
+    await this.storeTokenResponse(response.data);
     this.clearCache();
     this.diagnosticLogger?.logAuthDecision({
       decision: "allow",
@@ -621,7 +1052,10 @@ export class SessionAuthImpl implements SessionAuth {
    */
   async isAuthenticated(): Promise<boolean> {
     // Quick check: do we have a stored token?
-    const token = this.getStoredToken();
+    if (this.cookieSession) return (await this.get()) !== null;
+    const token = this.coreClient
+      ? (await this.coreClient.token.getTokens())?.accessToken
+      : this.getStoredToken();
     if (!token) {
       return false;
     }
@@ -660,7 +1094,10 @@ export class SessionAuthImpl implements SessionAuth {
   }
 }
 
-function getHeaderValue(headers: Record<string, string> | undefined, name: string): string | null {
+function getHeaderValue(
+  headers: Record<string, string> | undefined,
+  name: string,
+): string | null {
   if (!headers) {
     return null;
   }
@@ -671,15 +1108,4 @@ function getHeaderValue(headers: Record<string, string> | undefined, name: strin
     }
   }
   return null;
-}
-
-function isDirectAuthDPoPBindingError(error: string | undefined): error is
-  | "dpop_nonce_required"
-  | "dpop_replay_rejected"
-  | "token_binding_failed" {
-  return (
-    error === "dpop_nonce_required" ||
-    error === "dpop_replay_rejected" ||
-    error === "token_binding_failed"
-  );
 }

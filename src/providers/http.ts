@@ -8,7 +8,10 @@
  */
 
 import type { HttpClient, HttpOptions, HttpResponse } from "@authrim/core";
-import { sanitizeForLogging, sanitizeJsonForLogging } from "../utils/sensitive-data.js";
+import {
+  sanitizeForLogging,
+  sanitizeJsonForLogging,
+} from "../utils/sensitive-data.js";
 
 /**
  * Browser HTTP client options
@@ -96,6 +99,7 @@ export class BrowserHttpClient implements HttpClient {
         signal: options?.signal ?? controller.signal,
         // P0: 呼び出し側で credentials を指定可能、指定なければデフォルト
         credentials: options?.credentials ?? this.defaultCredentials,
+        redirect: "error",
       });
 
       const contentType = response.headers.get("content-type") ?? "";

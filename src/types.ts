@@ -5,6 +5,14 @@
  */
 
 import type {
+  FlowRuntimeView,
+  FlowRuntimeInput,
+  FlowRuntimeCancelResponse,
+  AuthorizationSnapshot,
+  AuthorizationDecision,
+  AuthorizationBatchResult,
+  PermissionInput,
+  SecurityProfile,
   Session,
   User,
   SocialProvider,
@@ -115,6 +123,28 @@ export interface DiagnosticLoggingOptions {
  * Authrim client configuration
  */
 export interface AuthrimConfig {
+  redirectUri?: string;
+  scopes?: string[];
+  resource?: string | string[];
+  audience?: string;
+  allowedOrigins?: string[];
+  checkResource?: string;
+  /** FAPI is executed by a confidential backend, never by browser code. */
+  security?: SecurityProfile;
+  /** Same-origin BFF endpoints. Defaults match @authrim/sveltekit session handlers. */
+  serverSession?: {
+    exchangeEndpoint?: string;
+    sessionEndpoint?: string;
+    logoutEndpoint?: string;
+    loginEndpoint?: string;
+    callbackEndpoint?: string;
+    checkEndpoint?: string;
+    /** Same-origin backend proxy for Step-Up, devices and delegated profile operations. */
+    apiEndpoint?: string;
+    /** Same-origin proxy base for the Flow Runtime API. */
+    flowEndpoint?: string;
+  };
+
   /** Authrim IdP URL */
   issuer: string;
   /** OAuth client ID */
@@ -125,6 +155,7 @@ export interface AuthrimConfig {
    * Enable OAuth/OIDC features (popup, silent auth, etc.)
    * When true, auth.oauth namespace becomes available
    */
+  /** @deprecated OAuth is always available and initialized on use. */
   enableOAuth?: boolean;
   /**
    * Storage options
@@ -209,6 +240,15 @@ export interface AuthError {
   severity: "info" | "warn" | "error" | "critical";
   /** Internal debugging info (not for public API) */
   cause?: unknown;
+  status?: number;
+  errorUri?: string;
+  retryAfterMs?: number;
+  /** Runtime Flow recovery instructions returned by Authrim. */
+  category?: string;
+  action?: string;
+  interactionId?: string;
+  field?: string;
+  problem?: string;
 }
 
 /**
@@ -260,13 +300,13 @@ export interface AuthEventPayloads {
   "session:changed": { session: Session | null; user: User | null };
   "session:expired": { reason: "timeout" | "revoked" | "logout" };
   "auth:login": {
-    session: Session;
-    user: User;
-    method: "passkey" | "emailCode" | "social";
+    session?: Session;
+    user?: User;
+    method: "passkey" | "emailCode" | "social" | "oauth";
   };
   "auth:logout": { redirectUri?: string };
   "auth:error": { error: AuthError };
-  "token:refreshed": { session: Session };
+  "token:refreshed": { expiresAt: number };
 }
 
 /**
@@ -315,12 +355,22 @@ export interface EmailCodeNamespace {
     code: string,
     options?: EmailCodeVerifyOptions,
   ): Promise<AuthResponse<AuthSessionData>>;
-  /** Check if there's a pending verification for an email */
+  /**
+   * Pending attempt metadata; never exposes credentials. expiresAt is the code expiry in
+   * `code` phase, or the recovery window expiry in `exchange` phase (not artifact validity).
+   */
+  getPendingVerification(email?: string): {
+    email: string;
+    attemptId: string;
+    expiresAt: number;
+    phase: "code" | "exchange";
+  } | null;
+  /** Whether the code or exchange recovery window is still active for this email. */
   hasPendingVerification(email: string): boolean;
-  /** Get remaining time for pending verification (in seconds) */
+  /** Seconds remaining in the current code or exchange recovery window. */
   getRemainingTime(email: string): number;
   /** Clear pending verification state */
-  clearPendingVerification(email: string): void;
+  clearPendingVerification(email: string): Promise<void>;
 }
 
 /**
@@ -352,13 +402,13 @@ export interface SessionNamespace {
   /** Get current session */
   get(): Promise<AuthResponse<AuthSessionData | null>>;
   /** Validate session */
-  validate(): Promise<boolean>;
+  validate(): Promise<AuthResponse<boolean>>;
   /** Get current user */
-  getUser(): Promise<User | null>;
+  getUser(): Promise<AuthResponse<User | null>>;
   /** Refresh session */
-  refresh(): Promise<Session | null>;
+  refresh(): Promise<AuthResponse<AuthSessionData | null>>;
   /** Check if user is authenticated */
-  isAuthenticated(): Promise<boolean>;
+  isAuthenticated(): Promise<AuthResponse<boolean>>;
   /** Clear session cache */
   clearCache(): void;
   /** Get storage key for the current session (advanced use) */
@@ -429,7 +479,7 @@ export interface HandoffNamespace {
     state: string,
     clientId: string,
     options?: HandoffVerifyOptions,
-  ): Promise<HandoffVerifyResponse>;
+  ): Promise<AuthResponse<HandoffVerifyResponse>>;
 
   /**
    * Verify handoff token and save to storage (convenience method)
@@ -451,43 +501,43 @@ export interface HandoffNamespace {
     handoffToken: string,
     state: string,
     options?: HandoffVerifyOptions,
-  ): Promise<{ session: Session; user: User; expiresAt: Date }>;
+  ): Promise<AuthResponse<{ session: Session; user: User; expiresAt: Date }>>;
 }
 
 export interface StepUpNamespace {
   start(
     request: StepUpStartRequest,
     options?: StepUpRequestOptions,
-  ): Promise<StepUpActionResponse>;
+  ): Promise<AuthResponse<StepUpActionResponse>>;
   getAction(
     actionId: string,
     options?: StepUpRequestOptions,
-  ): Promise<StepUpActionResponse>;
+  ): Promise<AuthResponse<StepUpActionResponse>>;
   complete<Input = unknown>(
     actionId: string,
     request: StepUpCompleteRequest<Input>,
     options?: StepUpIdempotentRequestOptions,
-  ): Promise<StepUpActionResponse>;
+  ): Promise<AuthResponse<StepUpActionResponse>>;
   resend(
     actionId: string,
     options?: StepUpIdempotentRequestOptions,
-  ): Promise<StepUpActionResponse>;
+  ): Promise<AuthResponse<StepUpActionResponse>>;
   cancel(
     actionId: string,
     options?: StepUpRequestOptions,
-  ): Promise<StepUpActionResponse>;
+  ): Promise<AuthResponse<StepUpActionResponse>>;
 }
 
 export interface CustomerProfilesNamespace {
   getWithElevationGrant(
     subjectUserId: string,
     options: CustomerProfileElevationReadOptions,
-  ): Promise<CustomerProfileElevationReadResponse>;
+  ): Promise<AuthResponse<CustomerProfileElevationReadResponse>>;
   updateDelegated(
     subjectUserId: string,
     input: CustomerProfileUpdateInput,
     options: CustomerProfileDelegatedWriteOptions,
-  ): Promise<CustomerProfileDelegatedWriteResponse>;
+  ): Promise<AuthResponse<CustomerProfileDelegatedWriteResponse>>;
 }
 
 export type BrowserListDevicesOptions = Omit<
@@ -510,16 +560,18 @@ export type BrowserUnlinkDeviceOptions = Omit<
 };
 
 export interface DevicesNamespace {
-  list(options?: BrowserListDevicesOptions): Promise<ListDevicesResponse>;
+  list(
+    options?: BrowserListDevicesOptions,
+  ): Promise<AuthResponse<ListDevicesResponse>>;
   rename(
     deviceId: string,
     displayName: string,
     options?: BrowserRenameDeviceOptions,
-  ): Promise<RenameDeviceResponse>;
+  ): Promise<AuthResponse<RenameDeviceResponse>>;
   unlink(
     deviceId: string,
     options?: BrowserUnlinkDeviceOptions,
-  ): Promise<UnlinkDeviceResponse>;
+  ): Promise<AuthResponse<UnlinkDeviceResponse>>;
 }
 
 /**
@@ -535,8 +587,10 @@ export interface SignOutOptions extends DirectAuthLogoutOptions {}
  * OAuth authorization URL options
  */
 export interface OAuthBuildAuthorizationUrlOptions {
-  redirectUri: string;
+  redirectUri?: string;
   scopes?: string[];
+  resource?: string | string[];
+  audience?: string;
   state?: string;
   nonce?: string;
   prompt?: "none" | "login" | "consent" | "select_account";
@@ -629,12 +683,12 @@ export type SilentLoginResult =
   | { status: "error"; error: string; errorDescription?: string };
 
 /**
- * OAuth namespace (only available when enableOAuth: true)
+ * OAuth namespace (always available)
  */
 export interface OAuthNamespace {
   /** Build OAuth authorization URL */
   buildAuthorizationUrl(
-    options: OAuthBuildAuthorizationUrlOptions,
+    options?: OAuthBuildAuthorizationUrlOptions,
   ): Promise<OAuthAuthorizationUrlResult>;
   /** Handle OAuth callback (explicit URL parameter) */
   handleCallback(url: string): Promise<AuthResponse<OAuthTokenSet>>;
@@ -680,6 +734,10 @@ export interface OAuthNamespace {
  * Sign in shortcuts (syntactic sugar)
  */
 export interface SignInShortcuts {
+  redirect(
+    options?: OAuthBuildAuthorizationUrlOptions,
+  ): Promise<AuthResponse<null>>;
+
   /** Sign in with Passkey */
   passkey(
     options?: PasskeyLoginOptions,
@@ -709,6 +767,35 @@ export interface SignUpShortcuts {
  * Base Authrim interface (without OAuth)
  */
 export interface AuthrimBase {
+  /** Service-assigned, server-verified Flow. Contract hashes and signatures stay internal. */
+  flow: {
+    start(options?: {
+      kind?: "login" | "registration";
+      locale?: string;
+      authorizationChallengeId?: string;
+    }): Promise<AuthResponse<FlowRuntimeView>>;
+    get(): Promise<AuthResponse<FlowRuntimeView | null>>;
+    submit(input?: {
+      selectedHandle?: string;
+      input?: FlowRuntimeInput;
+      /** The visit used to render the form, to reject an outdated form after navigation. */
+      visitId?: string;
+    }): Promise<AuthResponse<FlowRuntimeView>>;
+    back(targetScreen: string): Promise<AuthResponse<FlowRuntimeView>>;
+    cancel(): Promise<AuthResponse<FlowRuntimeCancelResponse>>;
+  };
+  handleCallback(url?: string): Promise<AuthResponse<OAuthTokenSet>>;
+  authorization: {
+    get(): Promise<AuthResponse<AuthorizationSnapshot | null>>;
+    check(
+      permission: PermissionInput,
+    ): Promise<AuthResponse<AuthorizationDecision>>;
+    checkBatch(
+      permissions: readonly PermissionInput[],
+      options?: { stopOnDeny?: boolean },
+    ): Promise<AuthResponse<AuthorizationBatchResult>>;
+  };
+
   // Direct Auth namespaces
   passkey: PasskeyNamespace;
   emailCode: EmailCodeNamespace;
@@ -728,11 +815,13 @@ export interface AuthrimBase {
     input: RequestInfo | URL,
     init?: AuthrimFetchOptions,
   ): Promise<Response>;
-  signOut(options?: SignOutOptions): Promise<void>;
+  signOut(options?: SignOutOptions): Promise<AuthResponse<null>>;
   signOutApplicationGroup(
     options?: Omit<SignOutOptions, "logoutScope">,
-  ): Promise<void>;
-  signOutAll(options?: Omit<SignOutOptions, "logoutScope">): Promise<void>;
+  ): Promise<AuthResponse<null>>;
+  signOutAll(
+    options?: Omit<SignOutOptions, "logoutScope">,
+  ): Promise<AuthResponse<null>>;
   setDiagnosticLogger?(logger: IDiagnosticLogger | null): void;
 
   // Event system
@@ -759,15 +848,12 @@ export interface AuthrimWithOAuth extends AuthrimBase {
 }
 
 /**
- * Conditional Authrim type based on config
+ * Authrim client type
  *
- * When enableOAuth is true, oauth namespace is available
- * When enableOAuth is false or undefined, oauth is undefined
+ * OAuth is available for every configuration; enableOAuth is deprecated.
  */
 export type Authrim<T extends AuthrimConfig = AuthrimConfig> =
-  T["enableOAuth"] extends true
-    ? AuthrimWithOAuth
-    : AuthrimBase & { oauth?: undefined };
+  T extends AuthrimConfig ? AuthrimWithOAuth : never;
 
 // =============================================================================
 // Re-export types from core
