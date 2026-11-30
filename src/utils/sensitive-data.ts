@@ -18,6 +18,8 @@ const SENSITIVE_FIELDS = new Set([
   "code",
   "auth_code",
   "direct_auth_artifact",
+  "flow_authorization",
+  "x-authrim-flow-authorization",
   "authCode",
   "token",
   "access_token",

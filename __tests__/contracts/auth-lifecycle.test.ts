@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { webcrypto } from "node:crypto";
 import { createAuthrim } from "../../src/authrim.js";
+import { createFakeIndexedDB } from "../helpers/indexeddb.js";
 import { SessionAuthImpl } from "../../src/direct-auth/session.js";
 
 const issuer = "https://auth.example.com";
@@ -58,6 +59,7 @@ beforeEach(() => {
   sessionStorage.clear();
   localStorage.clear();
   vi.stubGlobal("crypto", webcrypto);
+  vi.stubGlobal("indexedDB", createFakeIndexedDB());
 });
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -73,6 +75,23 @@ it("drains a delayed Cookie exchange before logout and rejects its obsolete resu
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.endsWith("/authenticate"))
+        return json({ flow_authorization: "flow_auth:proof", expires_in: 600 });
+      if (url.endsWith("/submit"))
+        return json({
+          interaction: {
+            id: "flow",
+            state: "completed",
+            current_step_id: null,
+          },
+          step: null,
+          completed: true,
+          authentication: {
+            direct_auth_artifact: "final-artifact",
+            expires_in: 60,
+          },
+          output: null,
+        });
       if (url.endsWith("/start")) return flow();
       if (url.endsWith("/send"))
         return json({

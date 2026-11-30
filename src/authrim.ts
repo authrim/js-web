@@ -1,4 +1,7 @@
-import type { DirectAuthExchangeRecovery } from "./direct-auth/protocol.js";
+import type {
+  DirectAuthExchangeRecovery,
+  TokenOrSessionResult,
+} from "./direct-auth/protocol.js";
 /**
  * Authrim SDK Main Entry Point
  *
@@ -259,6 +262,8 @@ export async function createAuthrim<T extends AuthrimConfig>(
   const dpopManager = coreClient.dpop!;
   const sessionHttp = {
     async fetch<T>(url: string, options: BrowserHttpOptions = {}) {
+      if (new URL(url, window.location.href).pathname === "/handoff/verify")
+        return coreClient.requestHandoff<T>(url, options);
       if (cookieSession) {
         assertSameOrigin(url);
         const headers = Object.fromEntries(
@@ -277,8 +282,6 @@ export async function createAuthrim<T extends AuthrimConfig>(
           credentials: "same-origin",
         });
       }
-      if (new URL(url, window.location.href).pathname === "/handoff/verify")
-        return coreClient.requestHandoff<T>(url, options);
       if (url === `${config.issuer.replace(/\/$/, "")}/token`) {
         const body = new URLSearchParams(String(options.body ?? ""));
         if (!body.has("resource") && config.resource)
@@ -330,7 +333,7 @@ export async function createAuthrim<T extends AuthrimConfig>(
 
   const runtimeBase = config.serverSession?.flowEndpoint ?? config.issuer;
   if (config.serverSession?.flowEndpoint) assertSameOrigin(runtimeBase);
-  const flowHttp = {
+  const flowTransport = {
     fetch: <T>(url: string, options?: BrowserHttpOptions) => {
       if (
         url.endsWith("/cancel") &&
@@ -366,7 +369,52 @@ export async function createAuthrim<T extends AuthrimConfig>(
       return http.fetch<T>(url, options);
     },
   };
-  const flowSession = new FlowRuntimeSession({
+  const flowHttp = {
+    async fetch<T>(url: string, options?: BrowserHttpOptions) {
+      const headers = new Headers(options?.headers);
+      const authorization = headers.get("X-Authrim-Flow-Authorization");
+      if (!authorization && !url.endsWith("/authenticate"))
+        return flowTransport.fetch<T>(url, options);
+      const path = new URL(url, window.location.href).pathname;
+      const runtimePath = path.slice(
+        path.indexOf("/api/v1/login/interactions/"),
+      );
+      const target = config.serverSession?.flowEndpoint
+        ? `${config.issuer.replace(/\/+$/, "")}${runtimePath}`
+        : url;
+      await dpopManager.initialize();
+      const send = async (nonce?: string) => {
+        headers.set(
+          "DPoP",
+          await dpopManager.generateProof(options?.method ?? "GET", target, {
+            ...(authorization
+              ? {
+                  accessTokenHash:
+                    await dpopManager.calculateAccessTokenHash(authorization),
+                }
+              : {}),
+            nonce,
+          }),
+        );
+        return flowTransport.fetch<T>(url, {
+          ...options,
+          headers: Object.fromEntries(headers.entries()),
+        });
+      };
+      let response = await send();
+      const nonce = new Headers(response.headers).get("DPoP-Nonce");
+      if (nonce) {
+        dpopManager.handleNonceResponse(nonce, target);
+        if (
+          response.status === 401 &&
+          (response.data as { error?: string })?.error === "use_dpop_nonce"
+        )
+          response = await send(nonce);
+      }
+      return response;
+    },
+  };
+  const flowSession = new FlowRuntimeSession<TokenOrSessionResult>({
     client: new FlowRuntimeClient({
       issuer: config.issuer,
       baseUrl: runtimeBase
@@ -376,7 +424,27 @@ export async function createAuthrim<T extends AuthrimConfig>(
     }),
     clientId: config.clientId,
     scopes,
-    authenticationOnly: !cookieSession,
+    authenticationGeneration: async () =>
+      (await coreClient.token.captureAuthentication()).sharedGeneration,
+    onAuthenticated: async (proof) => {
+      const result = await finalizeFlowAuthentication(
+        proof.artifact,
+        proof.codeVerifier,
+        proof.providerId,
+        proof.context,
+      );
+      emitter.emit("auth:login", {
+        session: result.session,
+        user: result.user,
+        method:
+          proof.method === "passkey"
+            ? "passkey"
+            : proof.method === "mail_otp"
+              ? "emailCode"
+              : "social",
+      });
+      return result;
+    },
     storage: transactionStorage,
     storageKey: "flow:active",
   });
@@ -387,6 +455,12 @@ export async function createAuthrim<T extends AuthrimConfig>(
         return flowSession.start(options);
       }),
     get: () => wrapWithAuthResponse(() => flowSession.get()),
+    emailCode: {
+      send: (email) =>
+        wrapWithAuthResponse(() => flowSession.sendEmailCode(email)),
+      verify: (attempt, code) =>
+        wrapWithAuthResponse(() => flowSession.verifyEmailCode(attempt, code)),
+    },
     submit: (input) => wrapWithAuthResponse(() => flowSession.submit(input)),
     back: (screen) =>
       wrapWithAuthResponse(async () => {
@@ -407,6 +481,13 @@ export async function createAuthrim<T extends AuthrimConfig>(
     issuer: config.issuer,
     clientId: config.clientId,
     http: sessionHttp,
+    directSessionDPoP: async () => {
+      await dpopManager.initialize();
+      return dpopManager.generateProof(
+        "POST",
+        `${config.issuer.replace(/\/+$/, "")}/api/v1/auth/direct/session`,
+      );
+    },
     coreClient,
     scopes,
     cookieSession,
@@ -431,7 +512,7 @@ export async function createAuthrim<T extends AuthrimConfig>(
   );
 
   // Token exchange callback
-  const exchangeToken = async (
+  const finalizeFlowAuthentication = async (
     authCode: string,
     codeVerifier: string,
     providerId?: string,
@@ -440,7 +521,6 @@ export async function createAuthrim<T extends AuthrimConfig>(
   ) => {
     const generation = authGeneration;
     assertAuthenticationCurrent(generation);
-    if (flowContext) await flowSession.assertCurrent(flowContext);
     if (config.security && config.security !== "standard")
       throw new AuthrimError(
         "configuration_error",
@@ -458,7 +538,53 @@ export async function createAuthrim<T extends AuthrimConfig>(
       config.browserRefreshTokenPolicy === "dpop_bound",
       providerId,
       flowContext,
-      recovery,
+      cookieSession && flowContext
+        ? { transactionId: flowContext.interactionId }
+        : recovery,
+    );
+  };
+
+  const exchangeToken = async (
+    artifact: string,
+    verifier: string,
+    providerId?: string,
+    context?: FlowAuthenticationContext,
+    recovery?: DirectAuthExchangeRecovery,
+  ): Promise<TokenOrSessionResult> => {
+    if (!context)
+      return finalizeFlowAuthentication(
+        artifact,
+        verifier,
+        providerId,
+        context,
+        recovery,
+      );
+    const assertCurrent = captureAuthentication();
+    if (config.security && config.security !== "standard")
+      throw new AuthrimError(
+        "configuration_error",
+        "Use signIn.redirect() with the configured confidential FAPI backend",
+      );
+    await ensureBrowserDPoPPreflight(
+      crypto,
+      resolveBrowserPublicClientMode(config),
+      useDPoPTokenRequests,
+    );
+    assertCurrent();
+    const result = await flowSession.authenticate(
+      context,
+      artifact,
+      verifier,
+      providerId,
+    );
+    assertCurrent();
+    if (result.result) return result.result;
+    throw new AuthrimError(
+      "interaction_required",
+      "Complete the remaining steps with auth.flow",
+      {
+        details: { flowPending: true },
+      },
     );
   };
 
@@ -510,6 +636,8 @@ export async function createAuthrim<T extends AuthrimConfig>(
         verifier,
         challenge,
         context,
+        (artifact, providerId) =>
+          exchangeToken(artifact, verifier, providerId, context),
       );
     },
     flow: flowSession,
@@ -529,7 +657,7 @@ export async function createAuthrim<T extends AuthrimConfig>(
 
   async function directResult(
     operation: () => Promise<AuthResult>,
-    method: "passkey" | "emailCode" | "social",
+    _method: "passkey" | "emailCode" | "social",
   ): Promise<AuthResponse<AuthSessionData>> {
     const generation = authGeneration;
     const response = await wrapWithAuthResponse(() =>
@@ -544,12 +672,6 @@ export async function createAuthrim<T extends AuthrimConfig>(
     const result = response.error
       ? response
       : authResultToResponse(response.data);
-    if (result.data && (result.data.tokens || result.data.session))
-      emitter.emit("auth:login", {
-        session: result.data.session,
-        user: result.data.user,
-        method,
-      });
     return result;
   }
 

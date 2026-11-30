@@ -1,6 +1,6 @@
 # Migrating to Web SDK 0.2
 
-Web 0.2 uses Core 0.2.3. Publish the corresponding Core release before Web. The development workspace links the sibling `../js-core/packages/core`; `pnpm pack` replaces `workspace:^` with the release's semver dependency. Published applications install Web normally and do not need the sibling checkout. The publish workflow checks out the matching fixed Core revision, builds both packages, and stages the `pnpm pack` output so dependency ranges and the migration/examples files match the tested tarball. Update that revision when changing the paired Core release.
+Web 0.2.1 uses Core 0.2.4. Publish the corresponding Core release before Web. The development workspace links the sibling `../js-core/packages/core`; `pnpm pack` replaces `workspace:^` with the release's semver dependency. Published applications install Web normally and do not need the sibling checkout. The publish workflow checks out the matching fixed Core revision, builds both packages, and stages the `pnpm pack` output so dependency ranges and the migration/examples files match the tested tarball. Update that revision when changing the paired Core release.
 
 ## One configuration and one session
 
@@ -44,7 +44,7 @@ window.opener.postMessage(
 // The SDK closes the popup after accepting its message.
 ```
 
-The paired server preserves RP state through the upstream callback and error return. In token mode the SDK redeems a handoff into a short-lived PKCE-bound artifact, then uses canonical `/token` issuance with its provider binding and the same DPoP key. Legacy low-level `handoff.verify()` responses remain opaque RP session tokens; they are not canonical OAuth access tokens. Use `social` for a service Flow, or `handoff.verifyAndSave()` for an already established handoff transaction. Cookie mode uses the existing configured exchange endpoint, whose BFF forwards a handoff to `/handoff/finalize`, then reads the managed session without exposing a token. Upgrade Core, Web and the server together. The server now saves both the Direct Auth challenge and its canonical authorization-code record for Social code and handoff issuance. Direct Auth codes must use the `direct-auth-finish` grant so provider/Flow checks cannot be bypassed with a standard authorization-code request.
+The paired server preserves RP state through the upstream callback and error return. In token mode the SDK redeems a handoff into a short-lived PKCE-bound artifact, then uses canonical `/token` issuance with its provider binding and the same DPoP key. Legacy low-level `handoff.verify()` responses remain opaque RP session tokens; they are not canonical OAuth access tokens. Use `social` for a service Flow, or `handoff.verifyAndSave()` for an already established handoff transaction. Both profiles redeem Social handoffs into credential proofs, continue the assigned Flow using a scoped temporary credential, and exchange the final artifact only after completion. Cookie mode then uses the existing configured session exchange endpoint; the BFF forwards DPoP and Runtime Flow authorization headers only to their intended routes. Upgrade Core, Web and the server together. The server now saves both the Direct Auth challenge and its canonical authorization-code record for Social code and handoff issuance. Direct Auth codes must use the `direct-auth-finish` grant so provider/Flow checks cannot be bypassed with a standard authorization-code request.
 
 `signIn.redirect(options)` navigates to the authorization/login entry point. In cookie mode it forwards `redirect_uri`, `scope`, repeated `resource`, `audience`, `prompt`, `login_hint`, `max_age` (including zero), and `acr_values` to the same-origin login endpoint. That backend owns validation, state/nonce/PKCE and OAuth completion. `redirectUri` is the OAuth callback; it is not a post-login destination. State and nonce are SDK/backend-managed and manual overrides return a configuration error.
 
@@ -183,3 +183,11 @@ The SDK removes the resume pointer once it receives the completed result.
 Passkey start/finish errors now preserve the server code, HTTP status, field and reason/problem.
 Validation and policy refusals are no longer reported as network failures. Applications can use
 the same `error.field` / `error.problem` handling as their ordinary Flow forms.
+
+Direct authentication can now continue required consent, profile inputs and email verification
+in a token profile as well as a cookie profile. If a credential method returns
+`interaction_required`, render `auth.flow.get()` and continue with `auth.flow.submit()`.
+The SDK finalizes tokens/session and emits `auth:login` only when the Flow completes.
+A passkey registration's address verification uses `auth.flow.emailCode.send/verify`.
+The paired server and Core/Web SDK changes must ship together; `authenticationOnly`
+no longer limits token clients to single-screen Flows.

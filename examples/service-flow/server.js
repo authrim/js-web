@@ -12,7 +12,7 @@ export async function proxyRequest(
     "/authrim/session/logout": ["POST", "/api/v1/auth/direct/logout"],
   };
   const runtime = url.pathname.match(
-    /^\/authrim\/runtime(\/api\/v1\/login\/interactions\/(?:start|[a-zA-Z0-9_-]+\/(?:submit|back|cancel|email-verification\/challenge)))$/,
+    /^\/authrim\/runtime(\/api\/v1\/login\/interactions\/(?:start|[a-zA-Z0-9_-]+\/(?:submit|back|cancel|authenticate|email-verification\/(?:challenge|send|verify))))$/,
   );
   let endpoint = runtime ? ["POST", runtime[1]] : endpoints[url.pathname];
   if (!endpoint) return new Response(null, { status: 404 });
@@ -31,6 +31,12 @@ export async function proxyRequest(
   if (cookies.length) headers.set("Cookie", cookies.join(";"));
   const interaction = request.headers.get("X-Authrim-Interaction-Id");
   if (interaction) headers.set("X-Authrim-Interaction-Id", interaction);
+  {
+    for (const name of ["X-Authrim-Flow-Authorization", "DPoP"]) {
+      const value = request.headers.get(name);
+      if (value && (runtime || name === "DPoP")) headers.set(name, value);
+    }
+  }
   if (endpoint[1].endsWith("/cancel"))
     headers.set("X-Authrim-Relay", "structured");
   let body;
@@ -43,6 +49,20 @@ export async function proxyRequest(
     }
     if (!input || Array.isArray(input) || typeof input !== "object")
       return new Response(null, { status: 400 });
+    if (
+      runtime &&
+      ((input.client_id !== undefined && input.client_id !== clientId) ||
+        (input.target_type !== undefined &&
+          input.target_type !== "oidc_client") ||
+        (input.target_id !== undefined && input.target_id !== clientId))
+    )
+      return new Response(null, { status: 403 });
+    if (
+      runtime &&
+      endpoint[1].endsWith("/start") &&
+      !input.resume_interaction_id
+    )
+      input = { ...input, client_id: clientId };
     if (!runtime) {
       if (
         url.pathname === "/authrim/session/exchange" &&
@@ -65,16 +85,21 @@ export async function proxyRequest(
     body = JSON.stringify(input);
     headers.set("Content-Type", "application/json");
   }
-  const upstream = await send(new URL(endpoint[1], issuer), {
-    method: request.method,
-    headers,
-    body,
-    redirect: "manual",
-  });
+  const upstream = await send(
+    new URL(issuer.replace(/\/+$/, "") + endpoint[1]),
+    {
+      method: request.method,
+      headers,
+      body,
+      redirect: "manual",
+    },
+  );
   const responseHeaders = new Headers({
     "Content-Type": "application/json",
     "Cache-Control": "no-store",
   });
+  const nonce = upstream.headers.get("DPoP-Nonce");
+  if (nonce) responseHeaders.set("DPoP-Nonce", nonce);
   let data;
   try {
     data = await upstream.json();
