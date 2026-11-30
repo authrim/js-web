@@ -44,6 +44,9 @@ describe("Web with real Core package", () => {
   let additionalFlowSteps: boolean;
   let flowVisit: string;
   let flowState: string;
+  let flowStep: string;
+  let flowAuthenticated: boolean;
+  let flowKind: "login" | "registration";
   let key: CryptoKeyPair;
   let jwk: JsonWebKey;
   let subject = "pairwise-user";
@@ -89,6 +92,9 @@ describe("Web with real Core package", () => {
     additionalFlowSteps = false;
     flowVisit = "visit-1";
     flowState = "active";
+    flowStep = "auth";
+    flowAuthenticated = false;
+    flowKind = "login";
     tokenNumber = 0;
     subject = "pairwise-user";
     nonce = "";
@@ -121,8 +127,59 @@ describe("Web with real Core package", () => {
         const body =
           typeof init.body === "string" ? new URLSearchParams(init.body) : null;
         requests.push({ url, headers, body });
+        if (url.endsWith("/flow-interaction-1/authenticate")) {
+          expect(headers.get("DPoP")).toBeTruthy();
+          const proof = JSON.parse(String(init.body));
+          expect(proof.client_id).toBe(clientId);
+          expect(proof.direct_auth_artifact).toBeTruthy();
+          flowAuthenticated = true;
+          return json({
+            flow_authorization: "flow_auth:proof-1",
+            expires_in: 600,
+          });
+        }
+        if (url.endsWith("/flow-interaction-1/submit")) {
+          expect(flowAuthenticated).toBe(true);
+          expect(headers.get("X-Authrim-Flow-Authorization")).toBe(
+            "flow_auth:proof-1",
+          );
+          expect(headers.get("DPoP")).toBeTruthy();
+          flowStep =
+            additionalFlowSteps && flowStep === "auth" ? "consent" : "complete";
+          flowState = flowStep === "complete" ? "completed" : "active";
+          return json({
+            schema_version: "authrim.login_ui.contract.v1",
+            interaction: {
+              id: "flow-interaction-1",
+              state: flowState,
+              current_step_id: flowStep === "complete" ? null : flowStep,
+              current_visit_id: flowVisit,
+            },
+            step:
+              flowStep === "consent"
+                ? {
+                    id: "consent",
+                    source_node_id: "consent",
+                    component: "consent_policy",
+                    render: true,
+                  }
+                : null,
+            completed: flowState === "completed",
+            output: null,
+            ...(flowState === "completed"
+              ? {
+                  authentication: {
+                    direct_auth_artifact: "completed-artifact",
+                    expires_in: 60,
+                  },
+                }
+              : {}),
+          });
+        }
+        if (url.endsWith("/flow-interaction-1/cancel")) return json({});
         if (url.endsWith("/api/v1/login/interactions/start")) {
           const request = JSON.parse(String(init.body));
+          if (!request.resume_interaction_id) flowKind = request.flow_kind;
           if (request.resume_interaction_id) {
             expect(request).toMatchObject({
               resume_interaction_id: "flow-interaction-1",
@@ -137,19 +194,22 @@ describe("Web with real Core package", () => {
               state: flowState,
               flow_id: "flow-1",
               flow_version_id: "version-1",
-              current_node_id: "auth",
-              current_step_id: "auth",
+              current_node_id: flowStep,
+              current_step_id: flowState === "completed" ? null : flowStep,
               current_visit_id: flowVisit,
               expires_at: Math.floor(Date.now() / 1000) + 600,
             },
             contract: {
-              flow_kind: "login",
+              flow_kind: flowKind,
               ui: {
                 steps: [
                   {
                     id: "auth",
                     source_node_id: "auth",
-                    component: "authentication_method_selector",
+                    component:
+                      flowKind === "registration"
+                        ? "registration_method_selector"
+                        : "authentication_method_selector",
                     render: true,
                     config: { output_handles: flowMethods },
                   },
@@ -170,6 +230,17 @@ describe("Web with real Core package", () => {
             signature: "sig-1",
             expires_in: 600,
             resumed: !!request.resume_interaction_id,
+            ...(flowState === "completed"
+              ? { output: { action: "complete" } }
+              : {}),
+            ...(flowState === "completed"
+              ? {
+                  authentication: {
+                    direct_auth_artifact: "completed-artifact",
+                    expires_in: 60,
+                  },
+                }
+              : {}),
           });
         }
         if (url.endsWith("/.well-known/openid-configuration"))
@@ -316,6 +387,8 @@ describe("Web with real Core package", () => {
           expect(Object.keys(payload)).toEqual(["permission"]);
           return json(result(payload.permission));
         }
+        if (url.endsWith("/authrim/session"))
+          return json({ error: "no_session" }, 401);
         if (url.includes("/api/v1/auth/direct/session"))
           return json({ session, user });
         if (url.includes("/api/v1/auth/direct/logout"))
@@ -418,14 +491,67 @@ describe("Web with real Core package", () => {
       browserRefreshTokenPolicy: "dpop_bound",
     });
     expect((await auth.emailCode.send("user@example.com")).error).toBeNull();
+    const events: string[] = [];
+    auth.on("auth:login", () => events.push("login"));
     const verified = await auth.emailCode.verify("user@example.com", "123456");
     expect(verified.error).toBeNull();
+    expect(events).toEqual(["login"]);
     const tokenRequest = requests.find((r) => r.url.endsWith("/token"))!;
     expect(tokenRequest.body?.get("resource")).toBe(api);
     expect(tokenRequest.body?.get("scope")).toBe("openid email offline_access");
     expect((await auth.session.get()).data?.user?.id).toBe("pairwise-user");
     expect((await auth.devices.list()).data?.devices).toEqual([]);
     expect((await auth.fetch(`${api}/direct`)).ok).toBe(true);
+  });
+
+  it("binds a proxied Flow proof to the issuer path rather than the proxy path", async () => {
+    const original = globalThis.fetch;
+    const prefixedIssuer = `${issuer}/tenant`;
+    let checked = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/authenticate")) {
+          const proof = new Headers(init?.headers).get("DPoP");
+          expect(decodeJwt(proof!).payload.htu).toBe(
+            `${prefixedIssuer}/api/v1/login/interactions/flow-interaction-1/authenticate`,
+          );
+          checked = true;
+          return json({ error: "temporarily_unavailable" }, 503);
+        }
+        return original(url.replace(`${issuer}/tenant`, issuer), init);
+      }),
+    );
+    const auth = await createAuthrim({
+      ...config,
+      issuer: prefixedIssuer,
+      serverSession: { flowEndpoint: "/runtime" },
+    });
+    expect((await auth.emailCode.send("user@example.com")).error).toBeNull();
+    expect(
+      (await auth.emailCode.verify("user@example.com", "123456")).error?.error,
+    ).toBe("temporarily_unavailable");
+    expect(checked).toBe(true);
+  });
+
+  it("uses the active RP registration for shared email-code methods without a second type option", async () => {
+    const auth = await createAuthrim(config);
+    expect((await auth.flow.start({ kind: "registration" })).error).toBeNull();
+    expect(
+      (
+        await auth.emailCode.send("user@example.com", {
+          humanVerificationResponse: "signup-proof",
+        })
+      ).error,
+    ).toBeNull();
+    const sent = requests.find((r) => r.url.endsWith("/email-code/send"));
+    expect(sent?.headers.get("X-Authrim-Human-Verification-Action")).toBe(
+      "signup",
+    );
+    expect((await auth.flow.get()).data?.contract.flow_kind).toBe(
+      "registration",
+    );
   });
 
   it("refuses a method disabled by the service contract before sending an email or requesting a token", async () => {
@@ -497,7 +623,7 @@ describe("Web with real Core package", () => {
       requests
         .find((r) => r.url.endsWith("/token"))
         ?.body?.get("direct_auth_artifact"),
-    ).toBe("pk-artifact");
+    ).toBe("completed-artifact");
   });
 
   it("does not open a provider popup when social login is absent from the service contract", async () => {
@@ -510,57 +636,73 @@ describe("Web with real Core package", () => {
     expect(open).not.toHaveBeenCalled();
   });
 
-  it("carries a social popup's service interaction through provider start and redemption", async () => {
-    flowMethods = ["google"];
-    const open = vi
-      .spyOn(window, "open")
-      .mockReturnValue({ closed: false, close: vi.fn() } as unknown as Window);
-    const auth = await createAuthrim(config);
-    const result = auth.social.loginWithPopup("google");
-    await vi.waitFor(() => expect(open).toHaveBeenCalledOnce());
-    expect(
-      new URL(String(open.mock.calls[0][0])).searchParams.get(
-        "runtime_interaction_id",
-      ),
-    ).toBe("flow-interaction-1");
-    for (const [source, returnedState] of [
-      [null, new URL(String(open.mock.calls[0][0])).searchParams.get("state")],
-      [open.mock.results[0].value, "wrong-state"],
-    ] as const) {
+  it.each(["login", "registration"] as const)(
+    "carries a social popup's %s interaction through provider start and redemption",
+    async (kind) => {
+      flowMethods = ["google"];
+      const open = vi
+        .spyOn(window, "open")
+        .mockReturnValue({
+          closed: false,
+          close: vi.fn(),
+        } as unknown as Window);
+      const auth = await createAuthrim(config);
+      if (kind === "registration")
+        expect((await auth.flow.start({ kind })).error).toBeNull();
+      const result = auth.social.loginWithPopup("google");
+      await vi.waitFor(() => expect(open).toHaveBeenCalledOnce());
+      expect(
+        new URL(String(open.mock.calls[0][0])).searchParams.get(
+          "runtime_interaction_id",
+        ),
+      ).toBe("flow-interaction-1");
+      for (const [source, returnedState] of [
+        [
+          null,
+          new URL(String(open.mock.calls[0][0])).searchParams.get("state"),
+        ],
+        [open.mock.results[0].value, "wrong-state"],
+      ] as const) {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            origin: window.location.origin,
+            source,
+            data: {
+              type: "authrim:social:callback",
+              code: "wrong",
+              state: returnedState,
+            },
+          }),
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(requests.some((r) => r.url.endsWith("/token"))).toBe(false);
+      // Finish storing the attempt before its callback arrives.
+      await new Promise((resolve) => setTimeout(resolve, 0));
       window.dispatchEvent(
         new MessageEvent("message", {
           origin: window.location.origin,
-          source,
+          source: open.mock.results[0].value,
           data: {
             type: "authrim:social:callback",
-            code: "wrong",
-            state: returnedState,
+            code: "social-artifact",
+            state: new URL(String(open.mock.calls[0][0])).searchParams.get(
+              "state",
+            ),
           },
         }),
       );
-    }
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(requests.some((r) => r.url.endsWith("/token"))).toBe(false);
-    // Finish storing the attempt before its callback arrives.
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    window.dispatchEvent(
-      new MessageEvent("message", {
-        origin: window.location.origin,
-        source: open.mock.results[0].value,
-        data: {
-          type: "authrim:social:callback",
-          code: "social-artifact",
-          state: new URL(String(open.mock.calls[0][0])).searchParams.get(
-            "state",
-          ),
-        },
-      }),
-    );
-    expect((await result).error).toBeNull();
-    const token = requests.find((r) => r.url.endsWith("/token"));
-    expect(token?.body?.get("direct_auth_artifact")).toBe("social-artifact");
-    expect(token?.body?.get("provider_id")).toBe("google");
-  });
+      expect((await result).error).toBeNull();
+      expect(
+        new URL(String(open.mock.calls[0][0])).searchParams.get("usage"),
+      ).toBe(kind === "registration" ? "signup" : null);
+      const token = requests.find((r) => r.url.endsWith("/token"));
+      expect(token?.body?.get("direct_auth_artifact")).toBe(
+        "completed-artifact",
+      );
+      expect(token?.body?.get("provider_id")).toBe("google");
+    },
+  );
 
   it("refuses cross-origin structured cancellation before making the request", async () => {
     const auth = await createAuthrim(config);
@@ -573,14 +715,25 @@ describe("Web with real Core package", () => {
   it("does not skip required consent or profile steps in token-only Direct Auth", async () => {
     additionalFlowSteps = true;
     const auth = await createAuthrim(config);
-    const result = await auth.emailCode.send("user@example.com");
-    expect(result.error?.error).toBe("interaction_required");
+    const events: string[] = [];
+    auth.on("auth:login", () => events.push("login"));
+    expect((await auth.emailCode.send("user@example.com")).error).toBeNull();
     expect(
-      requests.some(
-        (r) => r.url.includes("/email-code/") || r.url.endsWith("/token"),
-      ),
-    ).toBe(false);
-    expect((await auth.flow.get()).data?.contract.ui.steps).toHaveLength(2);
+      (await auth.emailCode.verify("user@example.com", "123456")).error?.error,
+    ).toBe("interaction_required");
+    expect(events).toEqual([]);
+    expect(requests.some((r) => r.url.endsWith("/token"))).toBe(false);
+    expect((await auth.flow.get()).data?.step?.component).toBe(
+      "consent_policy",
+    );
+    expect(
+      (await auth.flow.submit({ selectedHandle: "accepted" })).data?.completed,
+    ).toBe(true);
+    expect(
+      requests
+        .find((r) => r.url.endsWith("/token"))
+        ?.body?.get("direct_auth_artifact"),
+    ).toBe("completed-artifact");
   });
 
   it("pins a split email attempt to its interaction and visit, rejecting a changed step before verification", async () => {
@@ -729,6 +882,10 @@ describe("Web with real Core package", () => {
             },
             step: null,
             completed: true,
+            authentication: {
+              direct_auth_artifact: "completed-artifact",
+              expires_in: 60,
+            },
             output: { action: "complete", redirect_url: "/dashboard" },
           });
         }
@@ -745,7 +902,7 @@ describe("Web with real Core package", () => {
       (await auth.emailCode.verify("user@example.com", "123456")).data?.user
         ?.id,
     ).toBe("user-1");
-    const completed = await auth.flow.submit({ selectedHandle: "mail_otp" });
+    const completed = await auth.flow.get();
     expect(completed.error).toBeNull();
     expect(completed.data).toMatchObject({
       completed: true,
@@ -754,6 +911,54 @@ describe("Web with real Core package", () => {
     expect(requests.some((r) => r.url.endsWith("/token"))).toBe(false);
   });
 
+  it("recovers a completed Cookie Flow after losing its final exchange response", async () => {
+    const original = globalThis.fetch;
+    let saved = false,
+      exchanges = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/authrim/session"))
+          return saved
+            ? json({
+                session: {
+                  ...session,
+                  data: {
+                    client_id: clientId,
+                    runtime_interaction_id: "flow-interaction-1",
+                    direct_auth_transaction_id: "flow-interaction-1",
+                  },
+                },
+                user,
+              })
+            : json({ error: "no_session" }, 401);
+        if (url.endsWith("/authrim/session/exchange")) {
+          exchanges++;
+          saved = true;
+          throw new Error("Final response was lost");
+        }
+        return original(input, init);
+      }),
+    );
+    const auth = await createAuthrim({
+      ...config,
+      profile: "cookie",
+      serverSession: { flowEndpoint: "/runtime" },
+    });
+    const events: string[] = [];
+    auth.on("auth:login", () => events.push("login"));
+    expect((await auth.emailCode.send("user@example.com")).error).toBeNull();
+    expect(
+      (await auth.emailCode.verify("user@example.com", "123456")).error?.error,
+    ).toBe("network_error");
+    expect(events).toEqual([]);
+    const recovered = await auth.flow.get();
+    expect(recovered.error).toBeNull();
+    expect(recovered.data?.completed).toBe(true);
+    expect(exchanges).toBe(1);
+    expect(events).toEqual(["login"]);
+  });
   it("preserves cookie CSRF and refuses token material returned by the backend", async () => {
     document.cookie = "authrim_csrf=csrf-1; path=/";
     const fetch = vi.fn(async () => json({ session, user }));
@@ -1037,7 +1242,8 @@ describe("Web with real Core package", () => {
         expect(
           requests
             .find(
-              (r) => r.body?.get("direct_auth_artifact") === "handoff-artifact",
+              (r) =>
+                r.body?.get("direct_auth_artifact") === "completed-artifact",
             )
             ?.body?.get("provider_id"),
         ).toBe("google");
@@ -1046,7 +1252,7 @@ describe("Web with real Core package", () => {
         requests
           .find((r) => r.url.endsWith("/token"))
           ?.body?.get("direct_auth_artifact"),
-      ).toBe(mode === "code" ? "social-artifact" : "handoff-artifact");
+      ).toBe("completed-artifact");
     },
   );
 

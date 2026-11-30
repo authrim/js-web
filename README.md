@@ -23,7 +23,7 @@ const { data, error } = await auth.handleCallback();
 
 `auth.authorization.get()`, `check()`, and `checkBatch()` provide scoped authorization snapshots and unified RBAC/ABAC/ReBAC checks. The service remains responsible for validating the access token/DPoP and enforcing its decision.
 
-Direct Auth also reads the service's published Flow contract. `auth.flow.start()` lets a custom UI inspect the current step, and `get()`, `submit()`, `back()`, and `cancel()` keep the server-bound interaction. Disallowed methods are refused before authentication; Direct Auth does not fall back when Runtime Flow is disabled or unconfigured. See [service Flow requirements](./MIGRATION.md#service-flow-contracts), including the managed-session requirement for consent/profile steps.
+Direct Auth also reads the service's published Flow contract. `auth.flow.start()` lets a custom UI inspect the current step, and `get()`, `submit()`, `back()`, and `cancel()` keep the server-bound interaction. Disallowed methods are refused before authentication; Direct Auth does not fall back when Runtime Flow is disabled or unconfigured. See [service Flow requirements](./MIGRATION.md#service-flow-contracts), including token and Cookie support for consent, email verification and profile steps.
 
 ## Overview
 

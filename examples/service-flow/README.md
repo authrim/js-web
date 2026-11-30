@@ -5,8 +5,10 @@ This example uses the **current Admin Console Flow**: `/api/admin/flows` publish
 executes it. The legacy `/api/flow/*` API is not used.
 
 Publish and assign the application's login/registration Flow in Admin Console and enable
-Login Runtime Flow on Authrim. Use a cookie profile for screens after authentication:
-the Runtime API reads a managed Authrim session, not an OAuth access token.
+Login Runtime Flow on Authrim. Both `token` and `cookie` profiles support the assigned
+multi-screen Flow. Authentication creates a short-lived credential for that Flow only;
+the SDK issues application tokens or the managed session after all required steps finish.
+A token profile calls Runtime directly. The cookie profile uses the proxy below.
 
 `server.js` is a Fetch API handler for the application server. Mount it at `/authrim/*`
 with server-owned configuration (Node 22+ or an equivalent Fetch runtime):
@@ -132,73 +134,63 @@ The backend remains the authority for required fields, choices, consent and perm
 For an email → code-screen → consent/profile Flow:
 
 ```js
-const sent = await auth.emailCode.send(email); // PKCE generated and bound to this Flow
+const sent = await auth.emailCode.send(email); // PKCE and Flow binding are automatic
 if (sent.error) throw sent.error;
-const next = await auth.flow.submit({ selectedHandle: "mail_otp" });
-if (next.error) throw next.error;
-current = next.data;
-
-// On the code page, including after a reload:
+// Submit an explicit code-screen transition only when the published Flow requires it.
+// On the code page, including after reload:
 const pending = auth.emailCode.getPendingVerification();
-if (!pending) {
-  /* show that a new code is needed; do not create a new Flow silently */
-} else {
+if (pending) {
   const verified = await auth.emailCode.verify(pending.email, code);
-  if (verified.error) {
-    /* show error; a wrong code keeps the pending attempt */
+  if (verified.error && verified.error.error !== "interaction_required") {
+    showError(form, verified.error);
   } else {
-    const next = await auth.flow.submit({ selectedHandle: "submitted" });
+    const next = await auth.flow.get();
     if (next.error) throw next.error;
-    current = next.data;
+    current = next.data; // Render the remaining consent/input step, or enter the application.
   }
 }
 ```
 
-Use the handle declared by your published Flow (`verified` for an `email_verification`
-step, `submitted` for a screen with a code widget). Passkeys call `auth.passkey.login()`;
-then submit that step's declared success handle. The SDK verifies the offered method
-before sending a credential and carries the interaction through session creation.
+`interaction_required` after a credential was verified means required Flow steps remain.
+Use `flow.get()` and `flow.submit()` for both generated and handwritten forms. A required
+consent is never accepted automatically. The `completed` response means the SDK has also
+finished the token/session exchange; `auth:login` fires at that point. Passkey and Social
+methods follow the same contract. Start registration explicitly with
+`auth.flow.start({ kind: "registration" })`; Social uses that active Flow's kind.
 
-The signed Flow pointer and the active credential attempt use scoped tab sessionStorage.
-If a forward submit succeeds but its response is lost, signed resume preserves the attempt only
-when the server confirms the original visit/method and the forward path to the current visit.
-Back navigation and unrelated visits do not provide that confirmation. This requires the paired
-server change; historical visits without recorded parents cannot restore a changed checkpoint.
-An exchange failure retains its short-lived artifact and PKCE verifier, so a reload can retry
-without consuming the OTP again. Only already-submitted registration attributes are retained
-for resends, until that Flow expires; unsubmitted form drafts remain application state.
-Human Verification proofs are single use: supply a fresh proof for each send/resend, and the
-SDK never persists it. Verification/exchange success, new start, successful back/cancel, and
-sign-out remove the pending state. Await `auth.emailCode.clearPendingVerification(email)`
-to remove it explicitly.
+If a passkey registration reaches an `email_verification` step, verify the address for
+that same account with the Flow API, rather than starting another email sign-up:
+
+```js
+const sent = await auth.flow.emailCode.send(email);
+if (sent.error) throw sent.error;
+// Keep attemptId with the rendered page's state when navigating/reloading.
+const checked = await auth.flow.emailCode.verify(sent.data.attemptId, code);
+if (checked.error) showError(form, checked.error);
+else current = checked.data;
+```
+
+The signed Flow pointer, temporary Flow credential and PKCE verifier use scoped tab
+sessionStorage. Reload resumes that same interaction and checks the current server state.
+A separate tab's logout invalidates the saved authentication. A successful final exchange,
+new start, successful cancel, or sign-out removes the pending Flow credential. Back and
+stale-form checks still use server-issued visits; unsubmitted drafts remain app state.
+No application token or HttpOnly session is created while required steps remain.
+Human Verification proofs are single use: provide a fresh proof for each send/resend;
+the SDK does not persist them.
 
 On the code screen, including after expiry or reload, call the same `emailCode.send(email, options)`
 to resend. The SDK resumes only its recorded mail attempt and rechecks the original method policy.
 Do not submit the method selector again after a resend. A refused back leaves the attempt usable;
 a successful back invalidates it.
 
-```js
-const pending = auth.emailCode.getPendingVerification();
-// For a retry after OTP was accepted but the session exchange failed:
-if (pending?.phase === "exchange") {
-  const result = await auth.emailCode.verify(pending.email, "");
-  // Check result.error before advancing the Flow.
-}
-// For a resend, obtain a NEW proof from the configured widget when required:
-await auth.emailCode.send(pending.email, {
-  humanVerificationResponse: freshProof,
-});
-```
+Before the Flow credential is established, an email attempt in `exchange` can retry the
+accepted credential using `emailCode.verify(pending.email, "")`. Once the Flow credential
+exists, resume with `flow.get()` instead of verifying the OTP again. Expired credentials
+require a new authentication. Final OAuth token issuance is single use: if the server
+consumed the final artifact but its response was lost, surface the error and restart
+explicitly; the SDK does not silently select another Flow.
 
-Cookie exchange recovery checks the backend session's attempt/client/Flow identifiers; an older
-login cookie is not treated as a successful exchange. Once the artifact expires, its value and
-PKCE verifier are erased. A retry only reads the backend session and accepts a matching, still-valid
-cookie; it never posts expired credentials. Without one, request a new code. During `exchange`,
-the pending metadata's `expiresAt`, `hasPendingVerification`, and `getRemainingTime` describe the
-Flow recovery window, not artifact validity. This requires the matching Authrim server change that
-records `direct_auth_transaction_id`. Token-mode exchanges remain single use: if the
-server consumed the artifact but its token response was lost, show the returned error and send
-a new code within the same Flow rather than pretending that authentication succeeded.
 
 For registration, forward the fields and current widget proof to the credential API:
 

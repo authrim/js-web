@@ -74,6 +74,7 @@ export interface SessionManagerOptions {
    * browser clients that accept reload persistence.
    */
   tokenStorage?: "memory" | "sessionStorage";
+  directSessionDPoP?: () => Promise<string>;
   /** Optional DPoP proof provider for token endpoint requests. */
   tokenRequestDPoP?: {
     required: boolean;
@@ -114,6 +115,7 @@ export class SessionAuthImpl implements SessionAuth {
   private readonly cookieSession?: SessionManagerOptions["cookieSession"];
   private readonly storageKey: string;
   private readonly tokenStorage: "memory" | "sessionStorage";
+  private readonly directSessionDPoP?: () => Promise<string>;
   private readonly tokenRequestDPoP?: SessionManagerOptions["tokenRequestDPoP"];
   private diagnosticLogger: IDiagnosticLogger | null = null;
   private memoryToken: string | null = null;
@@ -146,6 +148,7 @@ export class SessionAuthImpl implements SessionAuth {
     this.cookieSession = options.cookieSession;
     this.storageKey = getStorageKey(options.issuer, options.clientId);
     this.tokenStorage = options.tokenStorage ?? "memory";
+    this.directSessionDPoP = options.directSessionDPoP;
     this.tokenRequestDPoP = options.tokenRequestDPoP;
   }
 
@@ -579,6 +582,10 @@ export class SessionAuthImpl implements SessionAuth {
     codeVerifier: string,
     codeChallenge: string,
     flowContext?: FlowAuthenticationContext,
+    authenticateFlow?: (
+      artifact: string,
+      providerId: string,
+    ) => Promise<TokenOrSessionResult>,
   ): Promise<TokenOrSessionResult> {
     const generation = this.generation;
     const assertCurrent = () => this.assertCurrent(generation);
@@ -588,17 +595,19 @@ export class SessionAuthImpl implements SessionAuth {
       return Promise.reject(error);
     }
     const task = (async () => {
+      const cookieHandoff = this.cookieSession && !authenticateFlow;
       const authentication = this.cookieSession
         ? undefined
         : await this.coreClient?.token.captureAuthentication();
       assertCurrent();
-      const endpoint =
-        this.cookieSession?.exchangeEndpoint ?? `${this.issuer}/handoff/verify`;
+      const endpoint = cookieHandoff
+        ? this.cookieSession!.exchangeEndpoint
+        : `${this.issuer}/handoff/verify`;
       const response = await this.http.fetch<Record<string, unknown>>(
         endpoint,
         {
           method: "POST",
-          credentials: this.cookieSession ? "same-origin" : undefined,
+          credentials: cookieHandoff ? "same-origin" : undefined,
           headers: {
             "Content-Type": "application/json",
             ...(flowContext
@@ -609,7 +618,7 @@ export class SessionAuthImpl implements SessionAuth {
             handoff_token: handoffToken,
             state,
             client_id: this.clientId,
-            ...(!this.cookieSession
+            ...(!cookieHandoff
               ? {
                   response_mode: "direct_auth",
                   code_challenge: codeChallenge,
@@ -622,7 +631,7 @@ export class SessionAuthImpl implements SessionAuth {
       assertCurrent();
       if (!response.ok)
         throw directAuthResponseError(response, "Handoff exchange failed");
-      if (this.cookieSession) {
+      if (cookieHandoff) {
         assertNoBrowserTokenMaterial(response.data, "Cookie handoff");
         const result = await this.http.fetch<Record<string, unknown>>(
           this.cookieSession.sessionEndpoint,
@@ -660,6 +669,19 @@ export class SessionAuthImpl implements SessionAuth {
           "invalid_response",
           "Missing handoff provider binding",
         );
+      if (authenticateFlow) {
+        const current = await this.coreClient?.token.captureAuthentication();
+        if (
+          authentication &&
+          (current?.generation !== authentication.generation ||
+            current?.sharedGeneration !== authentication.sharedGeneration)
+        )
+          throw new AuthrimError(
+            "invalid_state",
+            "Handoff authentication was invalidated by sign-out",
+          );
+        return authenticateFlow(artifact.direct_auth_artifact, providerId);
+      }
       const result = await this.exchangeTokenForGeneration(
         generation,
         artifact.direct_auth_artifact,
@@ -744,6 +766,9 @@ export class SessionAuthImpl implements SessionAuth {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
+            ...(flowContext && this.directSessionDPoP
+              ? { DPoP: await this.directSessionDPoP() }
+              : {}),
             ...(flowContext && {
               "X-Authrim-Interaction-Id": flowContext.interactionId,
             }),

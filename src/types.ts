@@ -775,6 +775,15 @@ export interface AuthrimBase {
       authorizationChallengeId?: string;
     }): Promise<AuthResponse<FlowRuntimeView>>;
     get(): Promise<AuthResponse<FlowRuntimeView | null>>;
+    emailCode: {
+      send(
+        email: string,
+      ): Promise<AuthResponse<{ attemptId: string; expiresIn: number }>>;
+      verify(
+        attemptId: string,
+        code: string,
+      ): Promise<AuthResponse<FlowRuntimeView>>;
+    };
     submit(input?: {
       selectedHandle?: string;
       input?: FlowRuntimeInput;

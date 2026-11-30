@@ -310,7 +310,7 @@ describe("response loss and expiration boundaries", () => {
   });
 
   it.each(["match", "other_attempt", "missing", "expired", "unavailable"])(
-    "probes but never replays an expired artifact (%s)",
+    "recovers the final cookie session without replaying an expired artifact (%s)",
     async (scenario) => {
       vi.useFakeTimers();
       const f = fixture(),
@@ -371,10 +371,14 @@ describe("response loss and expiration boundaries", () => {
       vi.setSystemTime(Date.now() + 61000);
       expect(email.getPendingVerification()?.phase).toBe("exchange");
       recovering = true;
-      if (scenario === "match")
-        expect((await email.verify("u@example.com", "")).success).toBe(true);
+      const recover = () =>
+        manager.exchangeToken("", "", false, undefined, context, {
+          transactionId: email.getPendingVerification()!.attemptId,
+          recoveryOnly: true,
+        });
+      if (scenario === "match") expect((await recover()).user.id).toBe("user");
       else
-        await expect(email.verify("u@example.com", "")).rejects.toMatchObject({
+        await expect(recover()).rejects.toMatchObject({
           code:
             scenario === "unavailable"
               ? "session_check_failed"
@@ -386,6 +390,25 @@ describe("response loss and expiration boundaries", () => {
       );
     },
   );
+
+  it("retains the original proof for scoped Flow recovery after a lost authenticate response", async () => {
+    vi.useFakeTimers();
+    const f = fixture(),
+      flow = f.flow();
+    const exchange = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("response lost"))
+      .mockResolvedValueOnce({ user: { id: "user" } });
+    const email = f.email(flow, exchange);
+    await email.send("u@example.com", { type: "signup" });
+    await flow.submit({ selectedHandle: "mail_otp" });
+    expect((await email.verify("u@example.com", "123456")).success).toBe(false);
+    vi.setSystemTime(Date.now() + 61000);
+    expect((await email.verify("u@example.com", "")).success).toBe(true);
+    const [artifact, verifier] = exchange.mock.calls[1];
+    expect(artifact).toBe("artifact");
+    expect(verifier).toMatch(/^[A-Za-z0-9._~-]{43,128}$/);
+  });
 
   it("never posts an expired artifact in token mode", async () => {
     const fetch = vi.fn();

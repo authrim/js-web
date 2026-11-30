@@ -142,7 +142,7 @@ export class SocialAuthImpl implements SocialAuth {
         "configuration_error",
         "Social state is SDK-managed; configure provider scopes on Authrim",
       );
-    const flowContext = await this.flow?.prepare(provider, "login", [
+    const flowContext = await this.flow?.prepare(provider, undefined, [
       `external:${provider}`,
       `external_idp:${provider}`,
       `oidc_${provider}`,
@@ -245,7 +245,7 @@ export class SocialAuthImpl implements SocialAuth {
         "configuration_error",
         "Social state is SDK-managed; configure provider scopes on Authrim",
       );
-    const flowContext = await this.flow?.prepare(provider, "login", [
+    const flowContext = await this.flow?.prepare(provider, undefined, [
       `external:${provider}`,
       `external_idp:${provider}`,
       `oidc_${provider}`,
@@ -476,6 +476,8 @@ export class SocialAuthImpl implements SocialAuth {
         message: error instanceof Error ? error.message : String(error),
       });
       await this.clearStoredState();
+      if (error instanceof AuthrimError && error.details?.flowPending === true)
+        this.clearUrlParams();
       if (error instanceof AuthrimError) throw error;
       return {
         success: false,
@@ -569,7 +571,11 @@ export class SocialAuthImpl implements SocialAuth {
     const raw = await this.storage.get(STORAGE_KEYS.FLOW_CONTEXT);
     if (!raw) throw new Error("Missing social Flow attempt binding");
     const value = JSON.parse(raw) as FlowAuthenticationContext;
-    if (!value.interactionId || !value.stepId || value.kind !== "login")
+    if (
+      !value.interactionId ||
+      !value.stepId ||
+      !["login", "registration"].includes(value.kind)
+    )
       throw new Error("Invalid social Flow attempt binding");
     return value;
   }
@@ -596,6 +602,8 @@ export class SocialAuthImpl implements SocialAuth {
 
     if (options.flowContext) {
       params.set("runtime_interaction_id", options.flowContext.interactionId);
+      if (options.flowContext.kind === "registration")
+        params.set("usage", "signup");
       if (options.flowContext.authorizationChallengeId)
         params.set(
           "authorization_challenge_id",

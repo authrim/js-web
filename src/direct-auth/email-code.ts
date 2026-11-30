@@ -209,7 +209,11 @@ export class EmailCodeAuthImpl implements EmailCodeAuth {
       if (now > (state.retainUntil ?? state.expiresAt)) {
         state.codeVerifier = "";
         this.pendingVerifications.delete(email);
-      } else if (state.artifact && now > state.artifact.expiresAt) {
+      } else if (
+        !state.flowContext &&
+        state.artifact &&
+        now > state.artifact.expiresAt
+      ) {
         // Keep non-secret correlation while this Flow can still recover a cookie. The
         // expired credential itself must not survive or be sent again.
         state.artifact.value = "";
@@ -247,10 +251,17 @@ export class EmailCodeAuthImpl implements EmailCodeAuth {
     const sendOptions = { ...previous?.sendOptions, ...options };
     const flowContext = await this.flow?.prepare(
       "mail_otp",
-      sendOptions.type === "signup" ? "registration" : "login",
+      sendOptions.type === undefined
+        ? undefined
+        : sendOptions.type === "signup"
+          ? "registration"
+          : "login",
       [],
       { continuation: true },
     );
+    if (flowContext && sendOptions.type === undefined)
+      sendOptions.type =
+        flowContext.kind === "registration" ? "signup" : "login";
     // Generate PKCE pair
     const { codeVerifier, codeChallenge } = await this.pkce.generatePKCE();
 
@@ -410,7 +421,8 @@ export class EmailCodeAuthImpl implements EmailCodeAuth {
     }
 
     try {
-      if (state.flowContext) await this.flow!.assertCurrent(state.flowContext);
+      if (state.flowContext && !state.artifact)
+        await this.flow!.assertCurrent(state.flowContext);
       if (!state.artifact) {
         // Verify code with server
         const request: EmailCodeVerifyRequest & { channel: "browser" } = {
@@ -525,7 +537,8 @@ export class EmailCodeAuthImpl implements EmailCodeAuth {
         await this.persistPending();
       }
       this.assertCurrent(generation);
-      const recoveryOnly = Date.now() >= state.artifact.expiresAt;
+      const recoveryOnly =
+        !state.flowContext && Date.now() >= state.artifact.expiresAt;
       const retry = state.exchangeAttempted === true || recoveryOnly;
       if (recoveryOnly) {
         state.artifact.value = "";
@@ -560,6 +573,13 @@ export class EmailCodeAuthImpl implements EmailCodeAuth {
         tokens,
       } as AuthResultWithTokens;
     } catch (error) {
+      if (
+        error instanceof AuthrimError &&
+        error.details?.flowPending === true
+      ) {
+        this.pendingVerifications.delete(email.toLowerCase());
+        await this.persistPending();
+      }
       if (
         state.artifact &&
         error instanceof AuthrimError &&
