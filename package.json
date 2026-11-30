@@ -1,7 +1,7 @@
 {
   "name": "@authrim/web",
   "packageManager": "pnpm@9.15.0",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Browser implementation for Authrim SDK",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -82,7 +82,7 @@
     "vite": "^7.3.1"
   },
   "peerDependencies": {
-    "@authrim/core": ">=0.2.4 <0.3.0"
+    "@authrim/core": ">=0.2.5 <0.3.0"
   },
   "engines": {
     "node": ">=18"
