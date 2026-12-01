@@ -24,7 +24,7 @@ jobs:
       # Keep this revision paired with the Core version required by Web.
       - name: Checkout matching Core SDK
         env:
-          CORE_SDK_REVISION: 93c51fa809136df11dee7d2d61b8e0963af68bf9
+          CORE_SDK_REVISION: c4ef68331b86eda49834df2b5031398107eea9f2
         run: |
           git init ../js-core
           git -C ../js-core remote add origin https://github.com/authrim/js-core.git
