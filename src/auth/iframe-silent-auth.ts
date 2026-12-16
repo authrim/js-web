@@ -50,6 +50,7 @@ export class IframeSilentAuth {
    * P1: TTL 対応で古い/期限切れを優先削除
    */
   private readonly attemptState = new Map<string, AttemptStateEntry>();
+  private readonly activeAborters = new Set<(reason: string) => void>();
 
   /** P0: attemptState の上限（メモリリーク保険） */
   private static readonly MAX_ATTEMPT_STATE_SIZE = 50;
@@ -61,6 +62,16 @@ export class IframeSilentAuth {
     private readonly client: AuthrimClient,
     private readonly captureAuthentication?: () => () => void,
   ) {}
+
+  /**
+   * Cancel any in-flight silent auth iframes and settle their Promises (e.g. on signOut or destroy).
+   */
+  cancelPending(reason = "Silent authentication cancelled"): void {
+    for (const abort of [...this.activeAborters]) {
+      abort(reason);
+    }
+    this.attemptState.clear();
+  }
 
   /**
    * P0/P1: attemptState の上限を超えたら古い/期限切れを優先削除
@@ -158,7 +169,19 @@ export class IframeSilentAuth {
       let resolved = false;
       let timeoutId: ReturnType<typeof setTimeout>;
 
+      const abortAttempt = (reason: string) => {
+        if (!resolved) {
+          resolved = true;
+          cleanup();
+          resolve({
+            success: false,
+            error: new AuthrimError("invalid_state", reason),
+          });
+        }
+      };
+
       const cleanup = () => {
+        this.activeAborters.delete(abortAttempt);
         if (timeoutId) clearTimeout(timeoutId);
         window.removeEventListener("message", messageHandler);
         // P0: window.name をクリア（別サイト遷移時に残ることがあるため）
@@ -168,6 +191,8 @@ export class IframeSilentAuth {
         }
         this.attemptState.delete(attemptId);
       };
+
+      this.activeAborters.add(abortAttempt);
 
       const messageHandler = async (event: MessageEvent) => {
         // P0: origin チェック（自身の origin と一致）

@@ -109,3 +109,12 @@ export interface DirectAuthExchangeRecovery {
   /** Probe a matching Cookie only; an expired artifact must never be posted. */
   recoveryOnly?: boolean;
 }
+
+/**
+ * Per-invocation operation context threaded explicitly from auth entry points to event emission
+ * so concurrent authentication attempts never overwrite each other's correlation IDs (U-02).
+ */
+export interface AuthenticationOperationContext {
+  readonly operationId: string;
+  readonly generation: number;
+}

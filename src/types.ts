@@ -58,6 +58,7 @@ export type StorageType = "memory" | "sessionStorage" | "localStorage";
 export type BrowserPublicClientMode = "strict" | "cookie_fallback" | "legacy";
 export type BrowserRefreshTokenPolicy = "disabled" | "dpop_bound";
 export type WebSdkProfile = AuthrimWebSdkProfile;
+export type ResolvedWebSdkProfile = Exclude<WebSdkProfile, "auto">;
 
 /**
  * Storage options
@@ -296,6 +297,11 @@ export type AuthEventName =
 /**
  * Event payloads for each event type
  */
+export interface AuthOperationCorrelationOptions {
+  /** Optional caller-supplied correlation ID echoed on the resulting `auth:login` event. */
+  operationId?: string;
+}
+
 export interface AuthEventPayloads {
   "session:changed": { session: Session | null; user: User | null };
   "session:expired": { reason: "timeout" | "revoked" | "logout" };
@@ -303,6 +309,10 @@ export interface AuthEventPayloads {
     session?: Session;
     user?: User;
     method: "passkey" | "emailCode" | "social" | "oauth";
+    /** Monotonic client invalidation epoch at the time login succeeded. */
+    generation?: number;
+    /** Unique operation correlation ID for matching a specific login invocation to its event. */
+    operationId?: string;
   };
   "auth:logout": { redirectUri?: string };
   "auth:error": { error: AuthError };
@@ -325,9 +335,13 @@ export type AuthEventHandler<E extends AuthEventName> = (
  */
 export interface PasskeyNamespace {
   /** Login with Passkey */
-  login(options?: PasskeyLoginOptions): Promise<AuthResponse<AuthSessionData>>;
+  login(
+    options?: PasskeyLoginOptions & AuthOperationCorrelationOptions,
+  ): Promise<AuthResponse<AuthSessionData>>;
   /** Sign up with Passkey (create account + register Passkey) */
-  signUp(options: PasskeySignUpOptions): Promise<AuthResponse<AuthSessionData>>;
+  signUp(
+    options: PasskeySignUpOptions & AuthOperationCorrelationOptions,
+  ): Promise<AuthResponse<AuthSessionData>>;
   /** Register a Passkey to existing account (requires authentication) */
   register(
     options?: PasskeyRegisterOptions,
@@ -353,7 +367,7 @@ export interface EmailCodeNamespace {
   verify(
     email: string,
     code: string,
-    options?: EmailCodeVerifyOptions,
+    options?: EmailCodeVerifyOptions & AuthOperationCorrelationOptions,
   ): Promise<AuthResponse<AuthSessionData>>;
   /**
    * Pending attempt metadata; never exposes credentials. expiresAt is the code expiry in
@@ -373,22 +387,52 @@ export interface EmailCodeNamespace {
   clearPendingVerification(email: string): Promise<void>;
 }
 
+export interface SocialLoginPopupCallOptions
+  extends SocialLoginOptions,
+    AuthOperationCorrelationOptions {
+  mode?: "popup";
+}
+
+export interface SocialLoginRedirectCallOptions extends SocialLoginOptions {
+  mode: "redirect";
+}
+
+export type SocialLoginCallOptions =
+  | SocialLoginPopupCallOptions
+  | SocialLoginRedirectCallOptions;
+
 /**
  * Social login namespace
  */
 export interface SocialNamespace {
+  /** Login with social provider (defaults to popup; set `{ mode: 'redirect' }` for top-level redirect) */
+  login(
+    provider: SocialProvider,
+    options?: SocialLoginPopupCallOptions,
+  ): Promise<AuthResponse<AuthSessionData>>;
+  login(
+    provider: SocialProvider,
+    options: SocialLoginRedirectCallOptions,
+  ): Promise<AuthResponse<null>>;
+  login(
+    provider: SocialProvider,
+    options?: SocialLoginCallOptions,
+  ): Promise<AuthResponse<AuthSessionData | null>>;
   /** Login with social provider (popup) */
   loginWithPopup(
     provider: SocialProvider,
-    options?: SocialLoginOptions,
+    options?: SocialLoginOptions & AuthOperationCorrelationOptions,
   ): Promise<AuthResponse<AuthSessionData>>;
   /** Login with social provider (redirect) */
   loginWithRedirect(
     provider: SocialProvider,
     options?: SocialLoginOptions,
   ): Promise<void>;
-  /** Handle callback from social provider (uses window.location.search) */
-  handleCallback(): Promise<AuthResponse<AuthSessionData>>;
+  /** Handle callback from social provider (defaults to `window.location.href` when `url` is omitted) */
+  handleCallback(
+    url?: string,
+    options?: AuthOperationCorrelationOptions,
+  ): Promise<AuthResponse<AuthSessionData>>;
   /** Check if current URL has callback parameters */
   hasCallbackParams(): boolean;
   /** Get supported providers */
@@ -621,7 +665,7 @@ export interface OAuthSilentAuthOptions {
 /**
  * OAuth popup login options
  */
-export interface OAuthPopupLoginOptions {
+export interface OAuthPopupLoginOptions extends AuthOperationCorrelationOptions {
   redirectUri?: string;
   scopes?: string[];
   popupFeatures?: {
@@ -691,7 +735,10 @@ export interface OAuthNamespace {
     options?: OAuthBuildAuthorizationUrlOptions,
   ): Promise<OAuthAuthorizationUrlResult>;
   /** Handle OAuth callback (explicit URL parameter) */
-  handleCallback(url: string): Promise<AuthResponse<OAuthTokenSet>>;
+  handleCallback(
+    url: string,
+    options?: AuthOperationCorrelationOptions,
+  ): Promise<AuthResponse<OAuthTokenSet>>;
   /** Silent authentication */
   silentAuth: {
     check(
@@ -727,36 +774,29 @@ export interface OAuthNamespace {
 }
 
 // =============================================================================
-// Shortcut Types
+// Standard Sign-In Types
 // =============================================================================
 
-/**
- * Sign in shortcuts (syntactic sugar)
- */
-export interface SignInShortcuts {
-  redirect(
-    options?: OAuthBuildAuthorizationUrlOptions,
-  ): Promise<AuthResponse<null>>;
-
-  /** Sign in with Passkey */
-  passkey(
-    options?: PasskeyLoginOptions,
-  ): Promise<AuthResponse<AuthSessionData>>;
-  /** Sign in with social provider (popup) */
-  social(
-    provider: SocialProvider,
-    options?: SocialLoginOptions,
-  ): Promise<AuthResponse<AuthSessionData>>;
+export interface SignInRedirectOptions extends OAuthBuildAuthorizationUrlOptions {
+  mode?: "redirect";
 }
 
+export interface SignInPopupOptions extends OAuthPopupLoginOptions {
+  mode: "popup";
+}
+
+export type SignInOptions = SignInRedirectOptions | SignInPopupOptions;
+
 /**
- * Sign up shortcuts (syntactic sugar)
+ * Standard Hosted Login entry point (symmetrical with `signOut()`).
+ *
+ * - `await auth.signIn()` — redirects to Hosted Login / Service Flow
+ * - `await auth.signIn({ mode: 'popup' })` — opens Hosted Login in a popup
  */
-export interface SignUpShortcuts {
-  /** Sign up with Passkey */
-  passkey(
-    options: PasskeySignUpOptions,
-  ): Promise<AuthResponse<AuthSessionData>>;
+export interface SignInFunction {
+  (options?: SignInRedirectOptions): Promise<AuthResponse<null>>;
+  (options: SignInPopupOptions): Promise<AuthResponse<OAuthTokenSet>>;
+  (options?: SignInOptions): Promise<AuthResponse<null | OAuthTokenSet>>;
 }
 
 // =============================================================================
@@ -793,7 +833,10 @@ export interface AuthrimBase {
     back(targetScreen: string): Promise<AuthResponse<FlowRuntimeView>>;
     cancel(): Promise<AuthResponse<FlowRuntimeCancelResponse>>;
   };
-  handleCallback(url?: string): Promise<AuthResponse<OAuthTokenSet>>;
+  handleCallback(
+    url?: string,
+    options?: AuthOperationCorrelationOptions,
+  ): Promise<AuthResponse<OAuthTokenSet>>;
   authorization: {
     get(): Promise<AuthResponse<AuthorizationSnapshot | null>>;
     check(
@@ -815,9 +858,8 @@ export interface AuthrimBase {
   customerProfiles: CustomerProfilesNamespace;
   devices: DevicesNamespace;
 
-  // Shortcuts (syntactic sugar)
-  signIn: SignInShortcuts;
-  signUp: SignUpShortcuts;
+  // Standard Hosted Login entry point
+  signIn: SignInFunction;
 
   // Utility
   fetch(
@@ -838,6 +880,13 @@ export interface AuthrimBase {
     event: E,
     handler: AuthEventHandler<E>,
   ): () => void;
+
+  /** Resolved session profile ('token' | 'cookie') of this client instance. */
+  readonly profile?: ResolvedWebSdkProfile;
+  /** Monotonic client authentication invalidation epoch. */
+  getAuthGeneration?(): number;
+  /** Release browser listeners, timers, and settle any in-flight popup/iframe authentication. */
+  destroy?(): void;
 }
 
 export interface AuthrimFetchOptions extends RequestInit {

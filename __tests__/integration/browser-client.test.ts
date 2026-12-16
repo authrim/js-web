@@ -196,23 +196,14 @@ describe("createAuthrim", () => {
       expect(auth.session.clearCache).toBeDefined();
     });
 
-    it("should expose signIn shortcuts", async () => {
+    it("should expose signIn as a callable Hosted Login function", async () => {
       const auth = await createAuthrim({
         issuer: "https://auth.example.com",
         clientId: "test-client-id",
       });
 
-      expect(auth.signIn.passkey).toBeDefined();
-      expect(auth.signIn.social).toBeDefined();
-    });
-
-    it("should expose signUp shortcuts", async () => {
-      const auth = await createAuthrim({
-        issuer: "https://auth.example.com",
-        clientId: "test-client-id",
-      });
-
-      expect(auth.signUp.passkey).toBeDefined();
+      expect(typeof auth.signIn).toBe("function");
+      expect(typeof auth.social.login).toBe("function");
     });
 
     it("should expose signOut helpers", async () => {
@@ -832,19 +823,27 @@ describe("createAuthrim", () => {
     });
   });
 
-  describe("shortcuts delegate correctly", () => {
-    it("signIn.passkey should delegate to passkey.login", async () => {
+  describe("signIn and social.login delegation", () => {
+    it("signIn({ mode: 'popup' }) delegates to oauth.popup.login and social.login delegates to popup/redirect", async () => {
       const auth = await createAuthrim({
         issuer: "https://auth.example.com",
         clientId: "test-client-id",
       });
 
-      // Both should be functions and return promises
-      const result1 = auth.signIn.passkey();
-      const result2 = auth.passkey.login();
+      const popupSpy = vi
+        .spyOn(auth.oauth.popup, "login")
+        .mockResolvedValue({
+          data: {
+            accessToken: "popup-tok",
+            tokenType: "DPoP",
+            expiresAt: Date.now() + 3600_000,
+          },
+          error: null,
+        });
 
-      expect(result1).toBeInstanceOf(Promise);
-      expect(result2).toBeInstanceOf(Promise);
+      const res = await auth.signIn({ mode: "popup" });
+      expect(popupSpy).toHaveBeenCalledTimes(1);
+      expect(res.data?.accessToken).toBe("popup-tok");
     });
   });
 });

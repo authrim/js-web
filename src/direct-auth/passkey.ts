@@ -34,6 +34,7 @@ import type {
   FlowAuthenticationContext,
 } from "@authrim/core";
 import type {
+  AuthenticationOperationContext,
   AuthResultWithTokens,
   DirectAuthArtifactResponse,
   TokenOrSessionResult,
@@ -85,6 +86,7 @@ export interface PasskeyAuthOptions {
     directAuthArtifact: string,
     codeVerifier: string,
     flowContext?: FlowAuthenticationContext,
+    operationContext?: AuthenticationOperationContext,
   ) => Promise<TokenOrSessionResult>;
 }
 
@@ -160,7 +162,12 @@ export class PasskeyAuthImpl implements PasskeyAuth {
   /**
    * Login with Passkey
    */
-  async login(options?: PasskeyLoginOptions): Promise<AuthResult> {
+  async login(
+    options?: PasskeyLoginOptions & {
+      operationContext?: AuthenticationOperationContext;
+    },
+  ): Promise<AuthResult> {
+    const operationContext = options?.operationContext;
     if (!this.isSupported()) {
       this.logDeny("passkey_not_supported");
       return {
@@ -344,13 +351,20 @@ export class PasskeyAuthImpl implements PasskeyAuth {
       const { direct_auth_artifact } = requireDirectAuthArtifactResponse(
         finishResponse.data,
       );
-      const result = flowContext
+      const result = operationContext
         ? await this.exchangeToken(
             direct_auth_artifact,
             codeVerifier,
             flowContext,
+            operationContext,
           )
-        : await this.exchangeToken(direct_auth_artifact, codeVerifier);
+        : flowContext
+          ? await this.exchangeToken(
+              direct_auth_artifact,
+              codeVerifier,
+              flowContext,
+            )
+          : await this.exchangeToken(direct_auth_artifact, codeVerifier);
 
       // P2: codeVerifier を明示的にクリア
       codeVerifier = "";
@@ -404,7 +418,12 @@ export class PasskeyAuthImpl implements PasskeyAuth {
   /**
    * Sign up with Passkey (create account + register Passkey)
    */
-  async signUp(options: PasskeySignUpOptions): Promise<AuthResult> {
+  async signUp(
+    options: PasskeySignUpOptions & {
+      operationContext?: AuthenticationOperationContext;
+    },
+  ): Promise<AuthResult> {
+    const operationContext = options.operationContext;
     if (!this.isSupported()) {
       this.logDeny("passkey_not_supported");
       return {
@@ -567,13 +586,20 @@ export class PasskeyAuthImpl implements PasskeyAuth {
       const { direct_auth_artifact } = requireDirectAuthArtifactResponse(
         finishResponse.data,
       );
-      const result = flowContext
+      const result = operationContext
         ? await this.exchangeToken(
             direct_auth_artifact,
             codeVerifier,
             flowContext,
+            operationContext,
           )
-        : await this.exchangeToken(direct_auth_artifact, codeVerifier);
+        : flowContext
+          ? await this.exchangeToken(
+              direct_auth_artifact,
+              codeVerifier,
+              flowContext,
+            )
+          : await this.exchangeToken(direct_auth_artifact, codeVerifier);
 
       // P2: codeVerifier を明示的にクリア
       codeVerifier = "";

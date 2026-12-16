@@ -1097,4 +1097,155 @@ describe("SessionAuthImpl", () => {
       expect(result).toBeNull();
     });
   });
+
+  describe("logout concurrency and tenant isolation", () => {
+    it("should reject an in-flight refreshAccessToken when logout completes first without resurrecting tokens", async () => {
+      let resolveRefreshFetch!: (value: HttpResponse<{
+        access_token: string;
+        refresh_token: string;
+        token_type: "DPoP";
+        expires_in: number;
+      }>) => void;
+
+      vi.mocked(mockHttp.fetch)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          data: {
+            access_token: "initial-access-token",
+            refresh_token: "initial-refresh-token",
+            token_type: "DPoP",
+            expires_in: 3600,
+          },
+        })
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveRefreshFetch = resolve;
+            }),
+        )
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          data: undefined,
+        });
+
+      await session.exchangeToken("auth-code-123", "code-verifier-123", true);
+      const refreshTask = session.refreshAccessToken();
+      await session.logout();
+
+      resolveRefreshFetch({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        data: {
+          access_token: "resurrected-access-token",
+          refresh_token: "resurrected-refresh-token",
+          token_type: "DPoP",
+          expires_in: 3600,
+        },
+      });
+
+      await expect(refreshTask).rejects.toMatchObject({
+        code: "invalid_state",
+      });
+      expect(session.getToken()).toBeNull();
+    });
+
+    it("should isolate session storage keys by tenantId while preserving default key without tenantId", () => {
+      const defaultSession = new SessionAuthImpl({
+        issuer: "https://auth.example.com",
+        clientId: "test-client-id",
+        http: mockHttp,
+      });
+      const tenantASession = new SessionAuthImpl({
+        issuer: "https://auth.example.com",
+        clientId: "test-client-id",
+        tenantId: "tenant-a",
+        http: mockHttp,
+      });
+      const tenantBSession = new SessionAuthImpl({
+        issuer: "https://auth.example.com",
+        clientId: "test-client-id",
+        tenantId: "tenant-b",
+        http: mockHttp,
+      });
+
+      expect(defaultSession.getStorageKey()).toBe(session.getStorageKey());
+      expect(tenantASession.getStorageKey()).not.toBe(defaultSession.getStorageKey());
+      expect(tenantASession.getStorageKey()).not.toBe(tenantBSession.getStorageKey());
+    });
+
+    it("Y-02: prevents an earlier slow session read from rolling back a newer cached session/user", async () => {
+      const cookieSessionManager = new SessionAuthImpl({
+        issuer: "https://auth.example.com",
+        clientId: "test-client-id",
+        http: mockHttp,
+        cookieSession: {
+          exchangeEndpoint: "/authrim/session/exchange",
+          sessionEndpoint: "/authrim/session",
+          logoutEndpoint: "/authrim/session/logout",
+        },
+      });
+
+      const resolvers: Array<(res: HttpResponse) => void> = [];
+      vi.mocked(mockHttp.fetch).mockImplementation(
+        () =>
+          new Promise<HttpResponse>((res) => {
+            resolvers.push(res);
+          }),
+      );
+
+      // Start Read #1 (slow) and Read #2 (fast) concurrently while cache is empty
+      const read1 = cookieSessionManager.get();
+      const read2 = cookieSessionManager.get();
+      expect(resolvers).toHaveLength(2);
+
+      // Read #2 resolves FIRST with `latest`
+      resolvers[1]!({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        data: {
+          session: {
+            id: "sess-latest",
+            userId: "user-1",
+            createdAt: "2026-01-01T00:00:00Z",
+            expiresAt: "2099-01-01T00:00:00Z",
+          },
+          user: { id: "user-1", email: "latest@example.com", name: "latest" },
+        },
+      });
+      await read2;
+      expect((await cookieSessionManager.getUser())?.name).toBe("latest");
+
+      // Read #1 resolves LATER with `earlier` -> MUST NOT roll back cache!
+      resolvers[0]!({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        data: {
+          session: {
+            id: "sess-earlier",
+            userId: "user-1",
+            createdAt: "2026-01-01T00:00:00Z",
+            expiresAt: "2099-01-01T00:00:00Z",
+          },
+          user: { id: "user-1", email: "earlier@example.com", name: "earlier" },
+        },
+      });
+      await read1;
+
+      expect((await cookieSessionManager.getUser())?.name).toBe("latest");
+      expect((await cookieSessionManager.get())?.id).toBe("sess-latest");
+      expect(resolvers).toHaveLength(2);
+    });
+  });
 });

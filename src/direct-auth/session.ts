@@ -58,6 +58,8 @@ export interface SessionManagerOptions {
   issuer: string;
   /** OAuth client ID */
   clientId: string;
+  /** Optional tenant identifier for storage key isolation */
+  tenantId?: string;
   /** HTTP client */
   http: Pick<BrowserHttpClient, "fetch">;
   coreClient?: AuthrimClient;
@@ -86,9 +88,15 @@ export interface SessionManagerOptions {
 /**
  * Generate storage key for the current issuer/client
  */
-function getStorageKey(issuer: string, clientId: string): string {
-  // Create a unique key based on issuer and clientId
-  const key = `${issuer}:${clientId}`;
+function getStorageKey(
+  issuer: string,
+  clientId: string,
+  tenantId?: string,
+): string {
+  // Create a unique key based on issuer, clientId, and optional tenantId
+  const key = tenantId
+    ? `${issuer}:${clientId}:${tenantId}`
+    : `${issuer}:${clientId}`;
   // Simple hash to make the key shorter and URL-safe
   let hash = 0;
   for (let i = 0; i < key.length; i++) {
@@ -122,6 +130,7 @@ export class SessionAuthImpl implements SessionAuth {
   private memoryRefreshToken: string | null = null;
 
   private generation = 0;
+  private cacheSeq = 0;
   private logoutPromise: Promise<void> | null = null;
   private readonly exchanges = new Set<Promise<unknown>>();
 
@@ -131,6 +140,12 @@ export class SessionAuthImpl implements SessionAuth {
         "invalid_state",
         "Authentication was invalidated by sign-out",
       );
+  }
+
+  private clearCacheFields(): void {
+    this.cachedSession = null;
+    this.cachedUser = null;
+    this.sessionCacheExpiry = 0;
   }
 
   // Cached session
@@ -146,7 +161,11 @@ export class SessionAuthImpl implements SessionAuth {
     this.coreClient = options.coreClient;
     this.scopes = options.scopes;
     this.cookieSession = options.cookieSession;
-    this.storageKey = getStorageKey(options.issuer, options.clientId);
+    this.storageKey = getStorageKey(
+      options.issuer,
+      options.clientId,
+      options.tenantId,
+    );
     this.tokenStorage = options.tokenStorage ?? "memory";
     this.directSessionDPoP = options.directSessionDPoP;
     this.tokenRequestDPoP = options.tokenRequestDPoP;
@@ -285,6 +304,8 @@ export class SessionAuthImpl implements SessionAuth {
       return this.cachedSession;
     }
 
+    const readSeq = ++this.cacheSeq;
+
     if (this.cookieSession) {
       const response = await this.http.fetch<{
         session?: Session;
@@ -295,8 +316,11 @@ export class SessionAuthImpl implements SessionAuth {
       });
       this.assertCurrent(generation);
       assertNoBrowserTokenMaterial(response.data, "Cookie session");
+      if (this.cacheSeq !== readSeq) {
+        return this.cachedSession;
+      }
       if (response.status === 401) {
-        this.clearCache();
+        this.clearCacheFields();
         return null;
       }
       if (!response.ok)
@@ -315,8 +339,10 @@ export class SessionAuthImpl implements SessionAuth {
       const coreClient = this.coreClient;
       const tokens = await coreClient.token.getTokens();
       if (!tokens) {
-        this.clearCache();
-        return null;
+        if (this.cacheSeq === readSeq) {
+          this.clearCacheFields();
+        }
+        return this.cacheSeq === readSeq ? null : this.cachedSession;
       }
       const user = await this.coreClient.getUser().catch(async (error) => {
         this.assertCurrent(generation);
@@ -329,12 +355,14 @@ export class SessionAuthImpl implements SessionAuth {
               "invalid_state",
               "UserInfo belongs to an earlier authentication",
             );
-          this.clearCache();
+          if (this.cacheSeq === readSeq) {
+            this.clearCacheFields();
+          }
           return null;
         }
         throw error;
       });
-      if (!user) return null;
+      if (!user) return this.cacheSeq === readSeq ? null : this.cachedSession;
       this.assertCurrent(generation);
       const current = await this.coreClient.token.getTokens();
       this.assertCurrent(generation);
@@ -354,6 +382,9 @@ export class SessionAuthImpl implements SessionAuth {
           "invalid_response",
           "UserInfo belongs to a different token subject",
         );
+      if (this.cacheSeq !== readSeq) {
+        return this.cachedSession;
+      }
       this.cachedUser = {
         ...user,
         id: user.sub,
@@ -375,7 +406,9 @@ export class SessionAuthImpl implements SessionAuth {
     // Get stored token
     const token = this.getStoredToken();
     if (!token) {
-      this.clearCache();
+      if (this.cacheSeq === readSeq) {
+        this.clearCacheFields();
+      }
       return null;
     }
 
@@ -391,11 +424,14 @@ export class SessionAuthImpl implements SessionAuth {
       });
 
       this.assertCurrent(generation);
+      if (this.cacheSeq !== readSeq) {
+        return this.cachedSession;
+      }
       if (!response.ok || !response.data?.session) {
         // Token might be invalid or expired
         if (response.status === 401) {
           this.removeStoredToken();
-          this.clearCache();
+          this.clearCacheFields();
           return null;
         }
         throw new AuthrimError(
@@ -410,9 +446,11 @@ export class SessionAuthImpl implements SessionAuth {
       this.cachedUser = normalized.user;
       this.sessionCacheExpiry = Date.now() + this.SESSION_CACHE_TTL;
       return this.cachedSession;
-    } catch (error) {
-      this.clearCache();
-      return null;
+    } catch {
+      if (this.cacheSeq === readSeq) {
+        this.clearCacheFields();
+      }
+      return this.cacheSeq === readSeq ? null : this.cachedSession;
     }
   }
 
@@ -657,6 +695,7 @@ export class SessionAuthImpl implements SessionAuth {
             "invalid_response",
             "Handoff session does not match this Flow",
           );
+        this.cacheSeq += 1;
         this.cachedSession = normalized.session;
         this.cachedUser = normalized.user;
         this.sessionCacheExpiry = Date.now() + this.SESSION_CACHE_TTL;
@@ -742,6 +781,7 @@ export class SessionAuthImpl implements SessionAuth {
             (!flowContext ||
               data.runtime_interaction_id === flowContext.interactionId)
           ) {
+            this.cacheSeq += 1;
             this.cachedSession = normalized.session;
             this.cachedUser = normalized.user;
             this.sessionCacheExpiry = Date.now() + this.SESSION_CACHE_TTL;
@@ -807,6 +847,7 @@ export class SessionAuthImpl implements SessionAuth {
           "invalid_response",
           "Missing cookie session or user",
         );
+      this.cacheSeq += 1;
       this.cachedSession = normalized.session;
       this.cachedUser = normalized.user;
       this.sessionCacheExpiry = Date.now() + this.SESSION_CACHE_TTL;
@@ -937,6 +978,7 @@ export class SessionAuthImpl implements SessionAuth {
     // Store browser token-session material according to the configured storage policy.
     this.assertCurrent(generation);
     await this.storeTokenResponse(tokenResponse, authentication);
+    this.clearCache();
 
     return {
       tokens: tokenResponse,
@@ -951,6 +993,8 @@ export class SessionAuthImpl implements SessionAuth {
    */
   async refreshAccessToken(): Promise<string | null> {
     if (this.cookieSession) return null;
+    const generation = this.generation;
+    this.assertCurrent(generation);
     if (this.coreClient)
       return (await this.coreClient.token.refresh()).accessToken;
     const refreshToken = this.getStoredRefreshToken();
@@ -1009,6 +1053,7 @@ export class SessionAuthImpl implements SessionAuth {
       throw error;
     }
 
+    this.assertCurrent(generation);
     if (!response.ok || !response.data?.access_token) {
       const errorData = response.data as unknown as {
         error?: string;
@@ -1094,9 +1139,8 @@ export class SessionAuthImpl implements SessionAuth {
    * Clear session cache
    */
   clearCache(): void {
-    this.cachedSession = null;
-    this.cachedUser = null;
-    this.sessionCacheExpiry = 0;
+    this.cacheSeq += 1;
+    this.clearCacheFields();
   }
 
   /**
