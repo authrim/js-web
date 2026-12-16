@@ -29,6 +29,7 @@ import {
   type EmailCodeVerifyResponse,
 } from "@authrim/core";
 import type {
+  AuthenticationOperationContext,
   AuthResultWithTokens,
   DirectAuthArtifactResponse,
   TokenOrSessionResult,
@@ -69,6 +70,7 @@ export interface EmailCodeAuthOptions {
     codeVerifier: string,
     flowContext?: FlowAuthenticationContext,
     recovery?: DirectAuthExchangeRecovery,
+    operationContext?: AuthenticationOperationContext,
   ) => Promise<TokenOrSessionResult>;
 }
 
@@ -233,6 +235,21 @@ export class EmailCodeAuthImpl implements EmailCodeAuth {
   }
 
   /**
+   * Release timers and pending in-memory verification attempts on client disposal.
+   */
+  destroy(): void {
+    this.stopCleanupTimer();
+    this.generation++;
+    for (const state of this.pendingVerifications.values()) {
+      state.codeVerifier = "";
+      if (state.artifact) {
+        state.artifact.value = "";
+      }
+    }
+    this.pendingVerifications.clear();
+  }
+
+  /**
    * Send verification code to email
    */
   async send(
@@ -356,8 +373,11 @@ export class EmailCodeAuthImpl implements EmailCodeAuth {
   async verify(
     email: string,
     code: string,
-    _options?: EmailCodeVerifyOptions,
+    options?: EmailCodeVerifyOptions & {
+      operationContext?: AuthenticationOperationContext;
+    },
   ): Promise<AuthResult> {
+    const operationContext = options?.operationContext;
     const generation = this.generation;
     await this.restorePending();
     this.assertCurrent(generation);
@@ -546,23 +566,37 @@ export class EmailCodeAuthImpl implements EmailCodeAuth {
       }
       state.exchangeAttempted = true;
       await this.persistPending();
-      const { session, user, tokens } = retry
+      const recoveryArg = retry
+        ? {
+            transactionId: state.attemptId,
+            ...(recoveryOnly ? { recoveryOnly: true } : {}),
+          }
+        : undefined;
+      const { session, user, tokens } = operationContext
         ? await this.exchangeToken(
             state.artifact.value,
             state.codeVerifier,
             state.flowContext,
-            {
-              transactionId: state.attemptId,
-              ...(recoveryOnly ? { recoveryOnly: true } : {}),
-            },
+            recoveryArg,
+            operationContext,
           )
-        : state.flowContext
+        : retry
           ? await this.exchangeToken(
               state.artifact.value,
               state.codeVerifier,
               state.flowContext,
+              recoveryArg,
             )
-          : await this.exchangeToken(state.artifact.value, state.codeVerifier);
+          : state.flowContext
+            ? await this.exchangeToken(
+                state.artifact.value,
+                state.codeVerifier,
+                state.flowContext,
+              )
+            : await this.exchangeToken(
+                state.artifact.value,
+                state.codeVerifier,
+              );
       this.pendingVerifications.delete(email.toLowerCase());
       await this.persistPending();
 

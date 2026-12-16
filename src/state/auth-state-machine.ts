@@ -223,9 +223,17 @@ export class AuthStateMachine {
     });
 
     // Notify listeners
-    for (const listener of this.listeners) {
+    for (const listener of [...this.listeners]) {
       try {
-        listener(snapshot);
+        const result: unknown = listener(snapshot);
+        if (
+          result &&
+          typeof (result as PromiseLike<unknown>).then === "function"
+        ) {
+          void (result as PromiseLike<unknown>).then(undefined, () => {
+            // Ignore async listener errors
+          });
+        }
       } catch {
         // Ignore listener errors
       }

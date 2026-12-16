@@ -36,6 +36,8 @@ export interface PopupAuthOptions extends Omit<
   fallbackToRedirect?: boolean;
   /** Redirect URI for fallback (defaults to current URL) */
   fallbackRedirectUri?: string;
+  /** Optional correlation ID echoed on the resulting `auth:login` event */
+  operationId?: string;
 }
 
 /** P1: attemptState のエントリ型（TTL 対応） */
@@ -55,6 +57,7 @@ export class PopupAuth {
    * P1: TTL 対応で古い/期限切れを優先削除
    */
   private readonly attemptState = new Map<string, PopupAttemptStateEntry>();
+  private readonly activeAborters = new Set<(reason: string) => void>();
 
   /** P0: attemptState の上限（メモリリーク保険） */
   private static readonly MAX_ATTEMPT_STATE_SIZE = 50;
@@ -68,8 +71,14 @@ export class PopupAuth {
   ) {}
 
   /**
-   * P0/P1: attemptState の上限を超えたら古い/期限切れを優先削除
+   * Cancel any in-flight OAuth popup windows and settle their Promises (e.g. on signOut or destroy).
    */
+  cancelPending(reason = "Authentication was cancelled"): void {
+    for (const abort of [...this.activeAborters]) {
+      abort(reason);
+    }
+    this.attemptState.clear();
+  }
   private pruneAttemptState(): void {
     const now = Date.now();
 
@@ -186,12 +195,26 @@ export class PopupAuth {
       let checkInterval: ReturnType<typeof setInterval>;
       let timeoutId: ReturnType<typeof setTimeout>;
 
+      const abortAttempt = (reason: string) => {
+        if (!resolved) {
+          resolved = true;
+          cleanup();
+          if (!popup.closed) {
+            popup.close();
+          }
+          reject(new AuthrimError("invalid_state", reason));
+        }
+      };
+
       const cleanup = () => {
+        this.activeAborters.delete(abortAttempt);
         if (checkInterval) clearInterval(checkInterval);
         if (timeoutId) clearTimeout(timeoutId);
         window.removeEventListener("message", messageHandler);
         this.attemptState.delete(attemptId);
       };
+
+      this.activeAborters.add(abortAttempt);
 
       const messageHandler = async (event: MessageEvent) => {
         // P0: origin チェック（自身の origin と一致）
@@ -285,10 +308,11 @@ export class PopupAuth {
 
         try {
           assertCurrent();
-          const tokens = await this.client.handleCallback(
-            event.data.url,
-            storedState,
-          );
+          const tokens = options?.operationId
+            ? await this.client.handleCallback(event.data.url, storedState, {
+                operationId: options.operationId,
+              })
+            : await this.client.handleCallback(event.data.url, storedState);
           assertCurrent();
           resolve(tokens);
         } catch (error) {

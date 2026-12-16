@@ -16,7 +16,7 @@ const auth = await createAuthrim({
   redirectUri: `${location.origin}/callback`,
   resource: "https://api.example.com",
 });
-await auth.signIn.redirect();
+await auth.signIn();
 // On the callback page:
 const { data, error } = await auth.handleCallback();
 ```

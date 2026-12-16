@@ -15,7 +15,7 @@
 // Main Entry Point
 // =============================================================================
 
-export { createAuthrim } from "./authrim.js";
+export { createAuthrim, resolveWebSdkProfile } from "./authrim.js";
 
 // =============================================================================
 // Type Definitions
@@ -27,6 +27,7 @@ export type {
   AuthrimFetchOptions,
   DiagnosticLoggingOptions,
   WebSdkProfile,
+  ResolvedWebSdkProfile,
 
   // Response types (Discriminated Union)
   AuthResponse,
@@ -52,9 +53,16 @@ export type {
   BrowserRenameDeviceOptions,
   BrowserUnlinkDeviceOptions,
 
-  // Shortcuts
-  SignInShortcuts,
-  SignUpShortcuts,
+  // Social call options
+  SocialLoginCallOptions,
+  SocialLoginPopupCallOptions,
+  SocialLoginRedirectCallOptions,
+
+  // Standard Sign-In
+  SignInFunction,
+  SignInOptions,
+  SignInRedirectOptions,
+  SignInPopupOptions,
 
   // OAuth (optional)
   OAuthNamespace,
@@ -72,6 +80,7 @@ export type {
   AuthEventName,
   AuthEventHandler,
   AuthEventPayloads,
+  AuthOperationCorrelationOptions,
 
   // Options
   SignOutOptions,

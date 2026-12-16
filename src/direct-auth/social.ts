@@ -22,7 +22,11 @@ import {
   type SocialLoginOptions,
   type AuthResult,
 } from "@authrim/core";
-import type { AuthResultWithTokens, TokenOrSessionResult } from "./protocol.js";
+import type {
+  AuthenticationOperationContext,
+  AuthResultWithTokens,
+  TokenOrSessionResult,
+} from "./protocol.js";
 
 /**
  * Storage keys for social login state
@@ -47,6 +51,7 @@ export interface SocialAuthOptions {
     verifier: string,
     challenge: string,
     context?: FlowAuthenticationContext,
+    operationContext?: AuthenticationOperationContext,
   ) => Promise<TokenOrSessionResult>;
   /** Scopes requested from Authrim, independent of upstream provider scopes. */
   scopes?: string[];
@@ -64,6 +69,7 @@ export interface SocialAuthOptions {
     codeVerifier: string,
     providerId?: string,
     flowContext?: FlowAuthenticationContext,
+    operationContext?: AuthenticationOperationContext,
   ) => Promise<TokenOrSessionResult>;
 }
 
@@ -93,11 +99,16 @@ export class SocialAuthImpl implements SocialAuth {
   private diagnosticLogger: IDiagnosticLogger | null = null;
 
   // Popup state
+  private activePopupToken: number | null = null;
+  private completingPopupToken: number | null = null;
+  private nextPopupToken = 0;
   private popupWindow: Window | null = null;
   private popupAssertCurrent: (() => void) | null = null;
+  private popupOperationContext: AuthenticationOperationContext | null = null;
   private popupCheckInterval: number | null = null;
   private popupResolve: ((result: AuthResult) => void) | null = null;
   private popupReject: ((error: unknown) => void) | null = null;
+  private readonly boundHandlePopupMessage: (event: MessageEvent) => void;
 
   constructor(options: SocialAuthOptions) {
     this.flow = options.flow;
@@ -111,8 +122,11 @@ export class SocialAuthImpl implements SocialAuth {
     this.captureAuthentication = options.captureAuthentication;
 
     // Listen for popup callback messages
+    this.boundHandlePopupMessage = (event: MessageEvent) => {
+      void this.handlePopupMessage(event);
+    };
     if (typeof window !== "undefined") {
-      window.addEventListener("message", this.handlePopupMessage.bind(this));
+      window.addEventListener("message", this.boundHandlePopupMessage);
     }
   }
 
@@ -134,102 +148,159 @@ export class SocialAuthImpl implements SocialAuth {
    */
   async loginWithPopup(
     provider: SocialProvider,
-    options?: SocialLoginOptions,
+    options?: SocialLoginOptions & {
+      operationContext?: AuthenticationOperationContext;
+    },
   ): Promise<AuthResult> {
-    const assertCurrent = this.captureAuthentication?.() ?? (() => {});
-    if (options?.state !== undefined || options?.scopes !== undefined)
+    if (this.activePopupToken !== null) {
+      this.logDeny("social_popup_in_progress", { provider });
       throw new AuthrimError(
-        "configuration_error",
-        "Social state is SDK-managed; configure provider scopes on Authrim",
+        "interaction_in_progress",
+        "Another social login is already in progress.",
       );
-    const flowContext = await this.flow?.prepare(provider, undefined, [
-      `external:${provider}`,
-      `external_idp:${provider}`,
-      `oidc_${provider}`,
-      `oauth2_${provider}`,
-    ]);
-    assertCurrent();
-    if (flowContext)
-      await this.storage.set(
-        STORAGE_KEYS.FLOW_CONTEXT,
-        JSON.stringify(flowContext),
-      );
-    // Generate PKCE pair and state
-    const { codeVerifier, codeChallenge } = await this.pkce.generatePKCE();
-    const state = await this.generateState();
-
-    // Build authorization URL
-    const redirectUri = options?.redirectUri || this.getPopupCallbackUrl();
-    const authUrl = this.buildAuthorizationUrl(provider, {
-      state,
-      flowContext,
-      codeChallenge,
-      redirectUri,
-      scopes: options?.scopes,
-      loginHint: options?.loginHint,
-    });
-
-    assertCurrent();
-    // Store state for callback verification
-    await this.storage.set(STORAGE_KEYS.STATE, state);
-    await this.storage.set(STORAGE_KEYS.CODE_VERIFIER, codeVerifier);
-    await this.storage.set(STORAGE_KEYS.PROVIDER, provider);
-
-    assertCurrent();
-    // Open popup
-    const popupFeatures = this.getPopupFeatures(options?.popupFeatures);
-    const popup = window.open(
-      authUrl,
-      "authrim_social_popup",
-      this.buildPopupFeaturesString(popupFeatures),
-    );
-
-    if (!popup) {
-      this.logDeny("social_popup_blocked", { provider });
-      return {
-        success: false,
-        error: {
-          error: "popup_blocked",
-          error_description:
-            "Popup was blocked by the browser. Please allow popups and try again.",
-          code: "AR004001",
-          meta: {
-            retryable: false,
-            severity: "warn",
-          },
-        },
-      };
     }
+    const popupToken = ++this.nextPopupToken;
+    this.activePopupToken = popupToken;
+    let waitingForPopup = false;
 
-    this.popupWindow = popup;
-    this.popupAssertCurrent = assertCurrent;
+    try {
+      const assertCurrent = this.captureAuthentication?.() ?? (() => {});
+      if (options?.state !== undefined || options?.scopes !== undefined)
+        throw new AuthrimError(
+          "configuration_error",
+          "Social state is SDK-managed; configure provider scopes on Authrim",
+        );
+      const flowContext = await this.flow?.prepare(provider, undefined, [
+        `external:${provider}`,
+        `external_idp:${provider}`,
+        `oidc_${provider}`,
+        `oauth2_${provider}`,
+      ]);
+      assertCurrent();
+      if (this.activePopupToken !== popupToken) {
+        return {
+          success: false,
+          error: {
+            error: "invalid_state",
+            error_description: "Authentication was cancelled",
+            code: "invalid_state",
+            meta: { retryable: false, severity: "error" },
+          },
+        };
+      }
+      if (flowContext)
+        await this.storage.set(
+          STORAGE_KEYS.FLOW_CONTEXT,
+          JSON.stringify(flowContext),
+        );
+      // Generate PKCE pair and state
+      const { codeVerifier, codeChallenge } = await this.pkce.generatePKCE();
+      const state = await this.generateState();
 
-    // Wait for popup to complete
-    return new Promise<AuthResult>((resolve, reject) => {
-      this.popupResolve = resolve;
-      this.popupReject = reject;
+      // Build authorization URL
+      const redirectUri = options?.redirectUri || this.getPopupCallbackUrl();
+      const authUrl = this.buildAuthorizationUrl(provider, {
+        state,
+        flowContext,
+        codeChallenge,
+        redirectUri,
+        scopes: options?.scopes,
+        loginHint: options?.loginHint,
+      });
 
-      // Check if popup is closed
-      this.popupCheckInterval = window.setInterval(() => {
-        if (popup.closed) {
-          this.cleanupPopup();
-          this.logDeny("social_popup_closed", { provider });
-          resolve({
-            success: false,
-            error: {
-              error: "popup_closed",
-              error_description:
-                "The login popup was closed before completing authentication.",
-              code: "AR004002",
-              meta: {
-                retryable: false,
-                severity: "warn",
-              },
+      assertCurrent();
+      if (this.activePopupToken !== popupToken) {
+        return {
+          success: false,
+          error: {
+            error: "invalid_state",
+            error_description: "Authentication was cancelled",
+            code: "invalid_state",
+            meta: { retryable: false, severity: "error" },
+          },
+        };
+      }
+      // Store state for callback verification
+      await this.storage.set(STORAGE_KEYS.STATE, state);
+      await this.storage.set(STORAGE_KEYS.CODE_VERIFIER, codeVerifier);
+      await this.storage.set(STORAGE_KEYS.PROVIDER, provider);
+
+      assertCurrent();
+      if (this.activePopupToken !== popupToken) {
+        return {
+          success: false,
+          error: {
+            error: "invalid_state",
+            error_description: "Authentication was cancelled",
+            code: "invalid_state",
+            meta: { retryable: false, severity: "error" },
+          },
+        };
+      }
+      // Open popup
+      const popupFeatures = this.getPopupFeatures(options?.popupFeatures);
+      const popup = window.open(
+        authUrl,
+        "authrim_social_popup",
+        this.buildPopupFeaturesString(popupFeatures),
+      );
+
+      if (!popup) {
+        this.logDeny("social_popup_blocked", { provider });
+        return {
+          success: false,
+          error: {
+            error: "popup_blocked",
+            error_description:
+              "Popup was blocked by the browser. Please allow popups and try again.",
+            code: "AR004001",
+            meta: {
+              retryable: false,
+              severity: "warn",
             },
-          });
-        }
-      }, 500);
-    });
+          },
+        };
+      }
+
+      this.popupWindow = popup;
+      this.popupAssertCurrent = assertCurrent;
+      this.popupOperationContext = options?.operationContext ?? null;
+      waitingForPopup = true;
+
+      // Wait for popup to complete
+      return new Promise<AuthResult>((resolve, reject) => {
+        this.popupResolve = resolve;
+        this.popupReject = reject;
+
+        // Check if popup is closed
+        this.popupCheckInterval = window.setInterval(() => {
+          if (popup.closed) {
+            if (this.completingPopupToken === popupToken) {
+              return;
+            }
+            this.cleanupPopup(popupToken);
+            this.logDeny("social_popup_closed", { provider });
+            resolve({
+              success: false,
+              error: {
+                error: "popup_closed",
+                error_description:
+                  "The login popup was closed before completing authentication.",
+                code: "AR004002",
+                meta: {
+                  retryable: false,
+                  severity: "warn",
+                },
+              },
+            });
+          }
+        }, 500);
+      });
+    } finally {
+      if (!waitingForPopup && this.activePopupToken === popupToken) {
+        this.activePopupToken = null;
+      }
+    }
   }
 
   /**
@@ -301,10 +372,22 @@ export class SocialAuthImpl implements SocialAuth {
   /**
    * Handle callback from social provider (redirect)
    */
-  async handleCallback(): Promise<AuthResult> {
+  async handleCallback(
+    url?: string,
+    operationContext?: AuthenticationOperationContext,
+  ): Promise<AuthResult> {
     const assertCurrent = this.captureAuthentication?.() ?? (() => {});
-    // Parse URL parameters
-    const params = new URLSearchParams(window.location.search);
+    // Parse URL parameters (supports explicit callback URL or current window.location)
+    const search =
+      url !== undefined
+        ? new URL(
+            url,
+            typeof window !== "undefined"
+              ? window.location.href
+              : "http://localhost",
+          ).search
+        : window.location.search;
+    const params = new URLSearchParams(search);
     const code = params.get("code");
     const handoff = params.get("handoff_token");
     if (
@@ -360,7 +443,7 @@ export class SocialAuthImpl implements SocialAuth {
     // Check for authorization code
     if (!code && !handoff) {
       this.logDeny("social_callback_invalid", {
-        hasCallbackParams: window.location.search.length > 0,
+        hasCallbackParams: search.length > 0,
       });
       await this.clearStoredState();
       return {
@@ -438,15 +521,24 @@ export class SocialAuthImpl implements SocialAuth {
             returnedState!,
             codeVerifier,
             flowContext,
+            operationContext,
           )
-        : flowContext
+        : operationContext
           ? await this.exchangeToken(
               code!,
               codeVerifier,
               providerId,
               flowContext,
+              operationContext,
             )
-          : await this.exchangeToken(code!, codeVerifier, providerId);
+          : flowContext
+            ? await this.exchangeToken(
+                code!,
+                codeVerifier,
+                providerId,
+                flowContext,
+              )
+            : await this.exchangeToken(code!, codeVerifier, providerId);
 
       assertCurrent();
       // Clear stored state
@@ -499,16 +591,41 @@ export class SocialAuthImpl implements SocialAuth {
   async clearPending(): Promise<void> {
     const resolve = this.popupResolve;
     this.cleanupPopup();
-    await this.clearStoredState();
+    try {
+      await this.clearStoredState();
+    } finally {
+      resolve?.({
+        success: false,
+        error: {
+          error: "invalid_state",
+          error_description: "Authentication was cancelled",
+          code: "invalid_state",
+          meta: { retryable: false, severity: "error" },
+        },
+      });
+    }
+  }
+
+  /**
+   * Release browser resources and settle any in-flight popup authentication on client disposal.
+   */
+  destroy(): void {
+    const resolve = this.popupResolve;
+    this.cleanupPopup();
+
     resolve?.({
       success: false,
       error: {
         error: "invalid_state",
-        error_description: "Authentication was cancelled",
-        code: "invalid_state",
-        meta: { retryable: false, severity: "error" },
+        error_description: "Authentication cancelled on client disposal",
+        code: "AR004006",
+        meta: { retryable: false, severity: "warn" },
       },
     });
+
+    if (typeof window !== "undefined") {
+      window.removeEventListener("message", this.boundHandlePopupMessage);
+    }
   }
 
   /**
@@ -549,19 +666,24 @@ export class SocialAuthImpl implements SocialAuth {
     state: string,
     verifier: string,
     context?: FlowAuthenticationContext,
+    operationContext?: AuthenticationOperationContext,
   ): Promise<TokenOrSessionResult> {
     if (!this.exchangeHandoff)
       throw new AuthrimError(
         "configuration_error",
         "Handoff exchange is not configured",
       );
-    return this.exchangeHandoff(
-      token,
-      state,
-      verifier,
-      await this.pkce.generateCodeChallenge(verifier),
-      context,
-    );
+    const challenge = await this.pkce.generateCodeChallenge(verifier);
+    return operationContext
+      ? this.exchangeHandoff(
+          token,
+          state,
+          verifier,
+          challenge,
+          context,
+          operationContext,
+        )
+      : this.exchangeHandoff(token, state, verifier, challenge, context);
   }
 
   private async readFlowContext(): Promise<
@@ -681,105 +803,182 @@ export class SocialAuthImpl implements SocialAuth {
       return;
     }
 
-    if (event.source !== this.popupWindow) return;
-    const expectedState = await this.storage.get(STORAGE_KEYS.STATE);
+    if (
+      !this.popupWindow ||
+      event.source !== this.popupWindow ||
+      this.completingPopupToken !== null
+    ) {
+      return;
+    }
+
+    const candidateToken = this.activePopupToken;
+    const candidateResolve = this.popupResolve;
+    const candidateReject = this.popupReject;
+    if (!candidateResolve || candidateToken === null) {
+      return;
+    }
+
+    let expectedState: string | null;
+    try {
+      expectedState = await this.storage.get(STORAGE_KEYS.STATE);
+    } catch (error) {
+      if (
+        this.activePopupToken === candidateToken &&
+        this.completingPopupToken === null
+      ) {
+        this.completingPopupToken = candidateToken;
+        this.closePopupWindow();
+        await this.clearStoredState();
+        const stillActive = this.activePopupToken === candidateToken;
+        this.cleanupPopup(candidateToken);
+        if (stillActive) {
+          if (error instanceof AuthrimError && candidateReject) {
+            candidateReject(error);
+          } else {
+            candidateResolve({
+              success: false,
+              error: {
+                error: "token_exchange_failed",
+                error_description:
+                  error instanceof Error
+                    ? error.message
+                    : "Failed to read authentication state",
+                code: "AR004006",
+                meta: { retryable: false, severity: "error" },
+              },
+            });
+          }
+        }
+      }
+      return;
+    }
+
     if (!expectedState || data.state !== expectedState) return;
-    // Save resolve function reference before cleanup (cleanup sets it to null)
+    const token = this.activePopupToken;
     const resolve = this.popupResolve;
     const reject = this.popupReject;
-    if (!resolve) {
+    if (
+      !resolve ||
+      token !== candidateToken ||
+      this.completingPopupToken !== null ||
+      !this.popupWindow ||
+      event.source !== this.popupWindow
+    ) {
       return;
     }
 
     const assertCurrent = this.popupAssertCurrent ?? (() => {});
-    // Close popup and clear interval
-    this.cleanupPopup();
+    const operationContext = this.popupOperationContext ?? undefined;
+    // Claim completion for this popup transaction synchronously and close popup window,
+    // while keeping `activePopupToken` locked until token exchange and state cleanup complete (W-02, X-02).
+    this.completingPopupToken = token;
+    this.closePopupWindow();
 
-    // Process callback
-    if (data.error) {
-      this.logDeny("social_callback_error", {
-        provider: data.error,
-        error: data.error,
-        error_description: data.error_description,
-      });
-      resolve({
-        success: false,
-        error: {
-          error: data.error,
-          error_description: data.error_description || "Authentication failed",
-          code: "AR004003",
-          meta: {
-            retryable: false,
-            severity: "error",
-          },
-        },
-      });
-      await this.clearStoredState();
-      return;
-    }
+    let settled = false;
+    const finishWithResult = async (result: AuthResult): Promise<void> => {
+      settled = true;
+      await this.clearStoredState(expectedState);
+      const stillActive = this.activePopupToken === token;
+      this.cleanupPopup(token);
+      if (stillActive) {
+        resolve(result);
+      }
+    };
 
-    if (
-      (!data.code && !data.handoff_token) ||
-      (data.code && data.handoff_token)
-    ) {
-      this.logDeny("social_callback_invalid_response");
-      resolve({
-        success: false,
-        error: {
-          error: "invalid_response",
-          error_description: "Missing authorization code",
-          code: "AR004004",
-          meta: {
-            retryable: false,
-            severity: "error",
-          },
-        },
-      });
-      await this.clearStoredState();
-      return;
-    }
+    const finishWithError = async (error: AuthrimError): Promise<void> => {
+      settled = true;
+      await this.clearStoredState(expectedState);
+      const stillActive = this.activePopupToken === token;
+      this.cleanupPopup(token);
+      if (stillActive && reject) {
+        reject(error);
+      }
+    };
 
-    // Get stored code_verifier
-    const codeVerifier = await this.storage.get(STORAGE_KEYS.CODE_VERIFIER);
-    if (!codeVerifier) {
-      this.logDeny("social_callback_missing_verifier");
-      resolve({
-        success: false,
-        error: {
-          error: "invalid_request",
-          error_description: "Missing code verifier",
-          code: "AR004005",
-          meta: {
-            retryable: false,
-            severity: "error",
-          },
-        },
-      });
-      await this.clearStoredState();
-      return;
-    }
-
-    const providerId = await this.storage.get(STORAGE_KEYS.PROVIDER);
-    if (!providerId) {
-      this.logDeny("social_callback_missing_provider");
-      resolve({
-        success: false,
-        error: {
-          error: "invalid_request",
-          error_description: "Missing provider",
-          code: "AR004005",
-          meta: {
-            retryable: false,
-            severity: "error",
-          },
-        },
-      });
-      await this.clearStoredState();
-      return;
-    }
-
-    // Exchange authorization code for session
+    // Guard the entire post-lock sequence (including storage reads & cleanup) so a storage
+    // exception can never leave `activePopupToken` locked or the caller Promise pending (Y-04).
     try {
+      // Process callback
+      if (data.error) {
+        this.logDeny("social_callback_error", {
+          provider: data.error,
+          error: data.error,
+          error_description: data.error_description,
+        });
+        await finishWithResult({
+          success: false,
+          error: {
+            error: data.error,
+            error_description:
+              data.error_description || "Authentication failed",
+            code: "AR004003",
+            meta: {
+              retryable: false,
+              severity: "error",
+            },
+          },
+        });
+        return;
+      }
+
+      if (
+        (!data.code && !data.handoff_token) ||
+        (data.code && data.handoff_token)
+      ) {
+        this.logDeny("social_callback_invalid_response");
+        await finishWithResult({
+          success: false,
+          error: {
+            error: "invalid_response",
+            error_description: "Missing authorization code",
+            code: "AR004004",
+            meta: {
+              retryable: false,
+              severity: "error",
+            },
+          },
+        });
+        return;
+      }
+
+      // Get stored code_verifier
+      const codeVerifier = await this.storage.get(STORAGE_KEYS.CODE_VERIFIER);
+      if (!codeVerifier) {
+        this.logDeny("social_callback_missing_verifier");
+        await finishWithResult({
+          success: false,
+          error: {
+            error: "invalid_request",
+            error_description: "Missing code verifier",
+            code: "AR004005",
+            meta: {
+              retryable: false,
+              severity: "error",
+            },
+          },
+        });
+        return;
+      }
+
+      const providerId = await this.storage.get(STORAGE_KEYS.PROVIDER);
+      if (!providerId) {
+        this.logDeny("social_callback_missing_provider");
+        await finishWithResult({
+          success: false,
+          error: {
+            error: "invalid_request",
+            error_description: "Missing provider",
+            code: "AR004005",
+            meta: {
+              retryable: false,
+              severity: "error",
+            },
+          },
+        });
+        return;
+      }
+
+      // Exchange authorization code for session
       const flowContext = await this.readFlowContext();
       if (flowContext) await this.flow!.assertCurrent(flowContext);
       assertCurrent();
@@ -789,19 +988,26 @@ export class SocialAuthImpl implements SocialAuth {
             data.state!,
             codeVerifier,
             flowContext,
+            operationContext,
           )
-        : flowContext
+        : operationContext
           ? await this.exchangeToken(
               data.code!,
               codeVerifier,
               providerId,
               flowContext,
+              operationContext,
             )
-          : await this.exchangeToken(data.code!, codeVerifier, providerId);
+          : flowContext
+            ? await this.exchangeToken(
+                data.code!,
+                codeVerifier,
+                providerId,
+                flowContext,
+              )
+            : await this.exchangeToken(data.code!, codeVerifier, providerId);
       assertCurrent();
-      await this.clearStoredState();
-
-      resolve({
+      await finishWithResult({
         success: true,
         session: result.session,
         user: result.user,
@@ -811,12 +1017,11 @@ export class SocialAuthImpl implements SocialAuth {
       this.logDeny("social_token_exchange_failed", {
         message: error instanceof Error ? error.message : String(error),
       });
-      await this.clearStoredState();
       if (error instanceof AuthrimError && reject) {
-        reject(error);
+        await finishWithError(error);
         return;
       }
-      resolve({
+      await finishWithResult({
         success: false,
         error: {
           error: "token_exchange_failed",
@@ -829,13 +1034,26 @@ export class SocialAuthImpl implements SocialAuth {
           },
         },
       });
+    } finally {
+      if (!settled && this.activePopupToken === token) {
+        this.cleanupPopup(token);
+        resolve({
+          success: false,
+          error: {
+            error: "token_exchange_failed",
+            error_description: "Popup authentication aborted unexpectedly",
+            code: "AR004006",
+            meta: { retryable: false, severity: "error" },
+          },
+        });
+      }
     }
   }
 
   /**
-   * Clean up popup state
+   * Close popup window and stop close-detection interval without releasing transaction lock.
    */
-  private cleanupPopup(): void {
+  private closePopupWindow(): void {
     if (this.popupCheckInterval) {
       clearInterval(this.popupCheckInterval);
       this.popupCheckInterval = null;
@@ -845,20 +1063,46 @@ export class SocialAuthImpl implements SocialAuth {
       this.popupWindow.close();
     }
     this.popupWindow = null;
+  }
+
+  /**
+   * Clean up popup window and release transaction state.
+   */
+  private cleanupPopup(token?: number): void {
+    if (token !== undefined && this.activePopupToken !== token) {
+      return;
+    }
+    this.closePopupWindow();
+    this.activePopupToken = null;
+    this.completingPopupToken = null;
     this.popupAssertCurrent = null;
+    this.popupOperationContext = null;
     this.popupResolve = null;
     this.popupReject = null;
   }
 
   /**
-   * Clear stored state
+   * Clear stored state (guarded by `expectedState` when provided so a stale cancelled
+   * transaction can never delete a newer transaction's PKCE/state keys).
    */
-  private async clearStoredState(): Promise<void> {
-    await this.storage.remove(STORAGE_KEYS.FLOW_CONTEXT);
-    await this.storage.remove(STORAGE_KEYS.STATE);
-    await this.storage.remove(STORAGE_KEYS.CODE_VERIFIER);
-    await this.storage.remove(STORAGE_KEYS.PROVIDER);
-    await this.storage.remove(STORAGE_KEYS.REDIRECT_URI);
+  private async clearStoredState(expectedState?: string): Promise<void> {
+    try {
+      if (expectedState !== undefined) {
+        const currentState = await this.storage.get(STORAGE_KEYS.STATE);
+        if (currentState !== null && currentState !== expectedState) {
+          return;
+        }
+      }
+    } catch {
+      // Proceed with best-effort removal if reading state fails (Y-04)
+    }
+    await Promise.allSettled([
+      this.storage.remove(STORAGE_KEYS.FLOW_CONTEXT),
+      this.storage.remove(STORAGE_KEYS.STATE),
+      this.storage.remove(STORAGE_KEYS.CODE_VERIFIER),
+      this.storage.remove(STORAGE_KEYS.PROVIDER),
+      this.storage.remove(STORAGE_KEYS.REDIRECT_URI),
+    ]);
   }
 
   /**

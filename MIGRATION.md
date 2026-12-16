@@ -12,7 +12,7 @@ const auth = await createAuthrim({
   resource: "https://api.example.com",
 });
 
-await auth.signIn.redirect();
+await auth.signIn();
 // On the callback page:
 const result = await auth.handleCallback();
 if (result.error) showError(result.error);
@@ -46,7 +46,7 @@ window.opener.postMessage(
 
 The paired server preserves RP state through the upstream callback and error return. In token mode the SDK redeems a handoff into a short-lived PKCE-bound artifact, then uses canonical `/token` issuance with its provider binding and the same DPoP key. Legacy low-level `handoff.verify()` responses remain opaque RP session tokens; they are not canonical OAuth access tokens. Use `social` for a service Flow, or `handoff.verifyAndSave()` for an already established handoff transaction. Both profiles redeem Social handoffs into credential proofs, continue the assigned Flow using a scoped temporary credential, and exchange the final artifact only after completion. Cookie mode then uses the existing configured session exchange endpoint; the BFF forwards DPoP and Runtime Flow authorization headers only to their intended routes. Upgrade Core, Web and the server together. The server now saves both the Direct Auth challenge and its canonical authorization-code record for Social code and handoff issuance. Direct Auth codes must use the `direct-auth-finish` grant so provider/Flow checks cannot be bypassed with a standard authorization-code request.
 
-`signIn.redirect(options)` navigates to the authorization/login entry point. In cookie mode it forwards `redirect_uri`, `scope`, repeated `resource`, `audience`, `prompt`, `login_hint`, `max_age` (including zero), and `acr_values` to the same-origin login endpoint. That backend owns validation, state/nonce/PKCE and OAuth completion. `redirectUri` is the OAuth callback; it is not a post-login destination. State and nonce are SDK/backend-managed and manual overrides return a configuration error.
+`signIn(options)` navigates to the authorization/login entry point (or opens a popup when `{ mode: 'popup' }` is passed). In cookie mode it forwards `redirect_uri`, `scope`, repeated `resource`, `audience`, `prompt`, `login_hint`, `max_age` (including zero), and `acr_values` to the same-origin login endpoint. That backend owns validation, state/nonce/PKCE and OAuth completion. `redirectUri` is the OAuth callback; it is not a post-login destination. State and nonce are SDK/backend-managed and manual overrides return a configuration error.
 
 Social uses the application's top-level `scopes` (default `openid profile`) for Authrim tokens. These are carried through the server's saved request and both callback formats. Provider scopes remain administrator-controlled; `SocialLoginOptions.scopes` does not configure Authrim scopes. The token endpoint rejects scopes outside the client's allowed list. This requires the matching Bridge update, including cookie-bound RP scope preservation.
 
@@ -112,7 +112,7 @@ await auth.emailCode.send(email, { type: "signup" });
 
 Submit only user-approved input and choices. The SDK does not render screens, accept consent automatically, or navigate to a returned completion/cancellation URL. Browser cancellation requires a same-origin Runtime endpoint/proxy; its structured form-post response is intentionally not exposed through cross-origin CORS. `flow.get()` exposes the current step and `backScreens`; a completed submit exposes the server's `output`. Errors preserve `field`, `problem`, `category`, `action`, `interactionId`, server code and HTTP status; after `step_conflict` or `consent_changed`, resume with `flow.get()` and render the current terms/step, rather than starting another interaction.
 
-Token-only Direct Auth supports authentication-only Flows. If the contract contains additional rendered steps or consent items on the authentication step, it returns `interaction_required` before sending credentials. Use `signIn.redirect()` to execute the full authorization Flow, or a managed-session backend in cookie mode. Browser OAuth access tokens are not substituted for the managed session that the current Runtime API requires.
+Token-only Direct Auth supports authentication-only Flows. If the contract contains additional rendered steps or consent items on the authentication step, it returns `interaction_required` before sending credentials. Use `signIn()` to execute the full authorization Flow, or a managed-session backend in cookie mode. Browser OAuth access tokens are not substituted for the managed session that the current Runtime API requires.
 
 Cookie-mode custom UI requires `serverSession.flowEndpoint`, a same-origin **proxy base URL**; the SDK appends `/api/v1/login/interactions/...`. The backend must proxy only supported Runtime routes and forward the correct managed Authrim session/CSRF context. Its artifact exchange must establish that same managed session and defer protocol continuation until the Flow has finished. The [service-flow example](examples/service-flow/README.md) includes a Fetch API proxy plus generated and handwritten form bindings tested against the real handlers. The SDK does not create backend routes. The current Admin Console Flow uses published `flow_versions`/`flow_assignments`; the legacy `/api/flow/*` engine is not used.
 
@@ -134,7 +134,7 @@ Provide `serverSession` overrides for different routes. OAuth completion require
 
 Mutations forward the configured double-submit CSRF cookie; the backend must issue and verify it and authenticate the session.
 
-`security: 'fapi2'` or `'fapi2-message-signing'` requires cookie mode and a confidential backend configured for that profile. `signIn.redirect()` requests that profile at the backend login route. The backend must enforce it with Core's FAPI configuration, registered signing credentials, and validated endpoints. Direct Auth artifact redemption is not a replacement for the FAPI authorization flow. Selecting cookie mode alone does not make an integration FAPI compliant. These local tests are not OIDF certification.
+`security: 'fapi2'` or `'fapi2-message-signing'` requires cookie mode and a confidential backend configured for that profile. `signIn()` requests that profile at the backend login route. The backend must enforce it with Core's FAPI configuration, registered signing credentials, and validated endpoints. Direct Auth artifact redemption is not a replacement for the FAPI authorization flow. Selecting cookie mode alone does not make an integration FAPI compliant. These local tests are not OIDF certification.
 
 Legacy browser mode is rejected. Cookie sessions cannot request browser-held refresh tokens. Browser token sessions require stable IndexedDB DPoP keys; failure does not fall back to Bearer. Shared localStorage refresh tokens also require Web Locks. Prefer memory, or explicit sessionStorage persistence when necessary.
 

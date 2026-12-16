@@ -1,4 +1,5 @@
 import type {
+  AuthenticationOperationContext,
   DirectAuthExchangeRecovery,
   TokenOrSessionResult,
 } from "./direct-auth/protocol.js";
@@ -9,11 +10,8 @@ import type {
  */
 
 import type {
-  PasskeyLoginOptions,
-  PasskeySignUpOptions,
   PasskeyRegisterOptions,
   EmailCodeSendOptions,
-  EmailCodeVerifyOptions,
   SocialLoginOptions,
   SocialProvider,
   AuthResult,
@@ -41,7 +39,10 @@ import type {
   DevicesNamespace,
   StepUpNamespace,
   CustomerProfilesNamespace,
+  SignInFunction,
+  SignInOptions,
   SignOutOptions,
+  SocialLoginCallOptions,
   OAuthNamespace,
   AuthResponse,
   AuthSessionData,
@@ -49,7 +50,7 @@ import type {
   SilentLoginResult,
   BrowserPublicClientMode,
   AuthrimFetchOptions,
-  WebSdkProfile,
+  ResolvedWebSdkProfile,
 } from "./types.js";
 
 import {
@@ -58,8 +59,6 @@ import {
   success,
   failureFromParams,
 } from "./response.js";
-
-import { createShortcuts } from "./shortcuts.js";
 
 import { PasskeyAuthImpl } from "./direct-auth/passkey.js";
 import { EmailCodeAuthImpl } from "./direct-auth/email-code.js";
@@ -126,9 +125,20 @@ class AuthEventEmitter {
   emit<E extends AuthEventName>(event: E, payload: AuthEventPayloads[E]): void {
     const eventHandlers = this.handlers.get(event);
     if (eventHandlers) {
-      for (const handler of eventHandlers) {
+      for (const handler of [...eventHandlers]) {
         try {
-          (handler as AuthEventHandler<E>)(payload);
+          const result: unknown = (handler as AuthEventHandler<E>)(payload);
+          if (
+            result &&
+            typeof (result as PromiseLike<unknown>).then === "function"
+          ) {
+            void (result as PromiseLike<unknown>).then(
+              undefined,
+              (error: unknown) => {
+                console.error(`Error in event handler for ${event}:`, error);
+              },
+            );
+          }
         } catch (error) {
           console.error(`Error in event handler for ${event}:`, error);
         }
@@ -192,9 +202,12 @@ export async function createAuthrim<T extends AuthrimConfig>(
   const useDPoPTokenRequests = shouldUseDPoPTokenRequests(config);
   const storageOptions: BrowserStorageOptions = config.storage ?? {};
   const storage = createBrowserStorage(storageOptions);
+  const tenantPrefixSuffix = config.tenantId
+    ? `:${encodeURIComponent(config.tenantId)}`
+    : "";
   const transactionStorage = createBrowserStorage({
     storage: "sessionStorage",
-    prefix: `${config.storage?.prefix ?? "authrim"}:transactions:${encodeURIComponent(config.issuer.replace(/\/+$/, ""))}:${encodeURIComponent(config.clientId)}`,
+    prefix: `${config.storage?.prefix ?? "authrim"}:transactions:${encodeURIComponent(config.issuer.replace(/\/+$/, ""))}:${encodeURIComponent(config.clientId)}${tenantPrefixSuffix}`,
   });
   const scopes =
     config.browserRefreshTokenPolicy === "dpop_bound"
@@ -246,6 +259,7 @@ export async function createAuthrim<T extends AuthrimConfig>(
   const coreClient = await createAuthrimClient({
     issuer: config.issuer,
     clientId: config.clientId,
+    tenantId: config.tenantId,
     http,
     crypto,
     storage,
@@ -308,12 +322,22 @@ export async function createAuthrim<T extends AuthrimConfig>(
   // Initialize event emitter
   const emitter = new AuthEventEmitter();
   let authGeneration = 0;
+  let destroyed = false;
+  let operationCounter = 0;
+  const createOperationContext = (
+    explicitOperationId?: string,
+  ): AuthenticationOperationContext => ({
+    operationId: explicitOperationId ?? `authrim_op_${++operationCounter}`,
+    generation: authGeneration,
+  });
   let signOutTask: Promise<AuthResponse<null>> | null = null;
   const assertAuthenticationCurrent = (generation: number) => {
-    if (generation !== authGeneration || signOutTask)
+    if (destroyed || generation !== authGeneration || signOutTask)
       throw new AuthrimError(
         "invalid_state",
-        "Authentication was invalidated by sign-out",
+        destroyed
+          ? "Authentication cancelled on client disposal"
+          : "Authentication was invalidated by sign-out",
       );
   };
   const captureAuthentication = () => {
@@ -442,6 +466,8 @@ export async function createAuthrim<T extends AuthrimConfig>(
             : proof.method === "mail_otp"
               ? "emailCode"
               : "social",
+        generation: authGeneration,
+        operationId: proof.operationId,
       });
       return result;
     },
@@ -480,6 +506,7 @@ export async function createAuthrim<T extends AuthrimConfig>(
   const sessionManager = new SessionAuthImpl({
     issuer: config.issuer,
     clientId: config.clientId,
+    tenantId: config.tenantId,
     http: sessionHttp,
     directSessionDPoP: async () => {
       await dpopManager.initialize();
@@ -504,7 +531,11 @@ export async function createAuthrim<T extends AuthrimConfig>(
   coreClient.on("auth:callback:complete", (event) => {
     if (event.success && !signOutTask) {
       sessionManager.clearCache();
-      emitter.emit("auth:login", { method: "oauth" });
+      emitter.emit("auth:login", {
+        method: "oauth",
+        generation: authGeneration,
+        operationId: event.operationId,
+      });
     }
   });
   coreClient.on("auth:required", () =>
@@ -518,13 +549,14 @@ export async function createAuthrim<T extends AuthrimConfig>(
     providerId?: string,
     flowContext?: FlowAuthenticationContext,
     recovery?: DirectAuthExchangeRecovery,
+    operationContext?: AuthenticationOperationContext,
   ) => {
-    const generation = authGeneration;
+    const generation = operationContext?.generation ?? authGeneration;
     assertAuthenticationCurrent(generation);
     if (config.security && config.security !== "standard")
       throw new AuthrimError(
         "configuration_error",
-        "Use signIn.redirect() with the configured confidential FAPI backend",
+        "Use signIn() with the configured confidential FAPI backend",
       );
     await ensureBrowserDPoPPreflight(
       crypto,
@@ -532,7 +564,7 @@ export async function createAuthrim<T extends AuthrimConfig>(
       useDPoPTokenRequests,
     );
     assertAuthenticationCurrent(generation);
-    return sessionManager.exchangeToken(
+    const exchanged = await sessionManager.exchangeToken(
       authCode,
       codeVerifier,
       config.browserRefreshTokenPolicy === "dpop_bound",
@@ -542,6 +574,8 @@ export async function createAuthrim<T extends AuthrimConfig>(
         ? { transactionId: flowContext.interactionId }
         : recovery,
     );
+    assertAuthenticationCurrent(generation);
+    return exchanged;
   };
 
   const exchangeToken = async (
@@ -550,6 +584,7 @@ export async function createAuthrim<T extends AuthrimConfig>(
     providerId?: string,
     context?: FlowAuthenticationContext,
     recovery?: DirectAuthExchangeRecovery,
+    operationContext?: AuthenticationOperationContext,
   ): Promise<TokenOrSessionResult> => {
     if (!context)
       return finalizeFlowAuthentication(
@@ -558,26 +593,29 @@ export async function createAuthrim<T extends AuthrimConfig>(
         providerId,
         context,
         recovery,
+        operationContext,
       );
-    const assertCurrent = captureAuthentication();
+    const expectedGeneration = operationContext?.generation ?? authGeneration;
+    assertAuthenticationCurrent(expectedGeneration);
     if (config.security && config.security !== "standard")
       throw new AuthrimError(
         "configuration_error",
-        "Use signIn.redirect() with the configured confidential FAPI backend",
+        "Use signIn() with the configured confidential FAPI backend",
       );
     await ensureBrowserDPoPPreflight(
       crypto,
       resolveBrowserPublicClientMode(config),
       useDPoPTokenRequests,
     );
-    assertCurrent();
+    assertAuthenticationCurrent(expectedGeneration);
     const result = await flowSession.authenticate(
       context,
       artifact,
       verifier,
       providerId,
+      operationContext?.operationId,
     );
-    assertCurrent();
+    assertAuthenticationCurrent(expectedGeneration);
     if (result.result) return result.result;
     throw new AuthrimError(
       "interaction_required",
@@ -599,8 +637,8 @@ export async function createAuthrim<T extends AuthrimConfig>(
           : http.fetch<T>(url, options),
     },
     crypto,
-    exchangeToken: (artifact, verifier, context) =>
-      exchangeToken(artifact, verifier, undefined, context),
+    exchangeToken: (artifact, verifier, context, opCtx) =>
+      exchangeToken(artifact, verifier, undefined, context, undefined, opCtx),
     flow: flowSession,
     scopes,
   });
@@ -610,8 +648,8 @@ export async function createAuthrim<T extends AuthrimConfig>(
     clientId: config.clientId,
     http,
     crypto,
-    exchangeToken: (artifact, verifier, context, recovery) =>
-      exchangeToken(artifact, verifier, undefined, context, recovery),
+    exchangeToken: (artifact, verifier, context, recovery, opCtx) =>
+      exchangeToken(artifact, verifier, undefined, context, recovery, opCtx),
     flow: flowSession,
     transactionStorage,
     scopes,
@@ -625,11 +663,20 @@ export async function createAuthrim<T extends AuthrimConfig>(
     crypto,
     storage: transactionStorage,
     captureAuthentication,
-    exchangeToken,
-    exchangeHandoff: async (token, state, verifier, challenge, context) => {
-      const assertCurrent = captureAuthentication();
+    exchangeToken: (artifact, verifier, providerId, context, opCtx) =>
+      exchangeToken(artifact, verifier, providerId, context, undefined, opCtx),
+    exchangeHandoff: async (
+      token,
+      state,
+      verifier,
+      challenge,
+      context,
+      opCtx,
+    ) => {
+      const expectedGeneration = opCtx?.generation ?? authGeneration;
+      assertAuthenticationCurrent(expectedGeneration);
       if (context) await flowSession.assertCurrent(context);
-      assertCurrent();
+      assertAuthenticationCurrent(expectedGeneration);
       return sessionManager.exchangeHandoff(
         token,
         state,
@@ -637,7 +684,14 @@ export async function createAuthrim<T extends AuthrimConfig>(
         challenge,
         context,
         (artifact, providerId) =>
-          exchangeToken(artifact, verifier, providerId, context),
+          exchangeToken(
+            artifact,
+            verifier,
+            providerId,
+            context,
+            undefined,
+            opCtx,
+          ),
       );
     },
     flow: flowSession,
@@ -680,12 +734,20 @@ export async function createAuthrim<T extends AuthrimConfig>(
   // ==========================================================================
 
   const passkey: PasskeyNamespace = {
-    async login(options?: PasskeyLoginOptions) {
-      return directResult(() => passkeyImpl.login(options), "passkey");
+    async login(options) {
+      const operationContext = createOperationContext(options?.operationId);
+      return directResult(
+        () => passkeyImpl.login({ ...(options ?? {}), operationContext }),
+        "passkey",
+      );
     },
 
-    async signUp(options: PasskeySignUpOptions) {
-      return directResult(() => passkeyImpl.signUp(options), "passkey");
+    async signUp(options) {
+      const operationContext = createOperationContext(options?.operationId);
+      return directResult(
+        () => passkeyImpl.signUp({ ...options, operationContext }),
+        "passkey",
+      );
     },
 
     async register(options?: PasskeyRegisterOptions) {
@@ -720,13 +782,14 @@ export async function createAuthrim<T extends AuthrimConfig>(
       );
     },
 
-    async verify(
-      email: string,
-      code: string,
-      options?: EmailCodeVerifyOptions,
-    ) {
+    async verify(email, code, options) {
+      const operationContext = createOperationContext(options?.operationId);
       return directResult(
-        () => emailCodeImpl.verify(email, code, options),
+        () =>
+          emailCodeImpl.verify(email, code, {
+            ...(options ?? {}),
+            operationContext,
+          }),
         "emailCode",
       );
     },
@@ -753,12 +816,35 @@ export async function createAuthrim<T extends AuthrimConfig>(
   // ==========================================================================
 
   const social: SocialNamespace = {
-    async loginWithPopup(
-      provider: SocialProvider,
-      options?: SocialLoginOptions,
-    ) {
+    login: ((provider: SocialProvider, options?: SocialLoginCallOptions) => {
+      if (options?.mode === "redirect") {
+        const { mode: _mode, ...redirectOpts } = options;
+        return wrapWithAuthResponse(async () => {
+          await socialImpl.loginWithRedirect(provider, redirectOpts);
+          return null;
+        });
+      }
+      const { mode: _mode, operationId, ...popupOpts } = options ?? {};
+      const operationContext = createOperationContext(operationId);
       return directResult(
-        () => socialImpl.loginWithPopup(provider, options),
+        () =>
+          socialImpl.loginWithPopup(provider, {
+            ...popupOpts,
+            operationContext,
+          }),
+        "social",
+      );
+    }) as SocialNamespace["login"],
+
+    async loginWithPopup(provider, options) {
+      const { operationId, ...popupOpts } = options ?? {};
+      const operationContext = createOperationContext(operationId);
+      return directResult(
+        () =>
+          socialImpl.loginWithPopup(provider, {
+            ...popupOpts,
+            operationContext,
+          }),
         "social",
       );
     },
@@ -770,8 +856,12 @@ export async function createAuthrim<T extends AuthrimConfig>(
       await socialImpl.loginWithRedirect(provider, options);
     },
 
-    async handleCallback() {
-      return directResult(() => socialImpl.handleCallback(), "social");
+    async handleCallback(url?: string, options?: { operationId?: string }) {
+      const operationContext = createOperationContext(options?.operationId);
+      return directResult(
+        () => socialImpl.handleCallback(url, operationContext),
+        "social",
+      );
     },
 
     hasCallbackParams() {
@@ -900,6 +990,7 @@ export async function createAuthrim<T extends AuthrimConfig>(
           session: result.session,
           user: result.user,
           method: "social",
+          generation: authGeneration,
         });
         return {
           session: result.session,
@@ -914,9 +1005,13 @@ export async function createAuthrim<T extends AuthrimConfig>(
   // Sign Out
   // ==========================================================================
 
+  let cancelPendingOAuth: (reason?: string) => void = () => {};
+
   function signOut(options?: SignOutOptions): Promise<AuthResponse<null>> {
     if (signOutTask) return signOutTask;
     authGeneration++;
+    passkeyImpl.cancelConditionalUI();
+    cancelPendingOAuth("Authentication was invalidated by sign-out");
     const oauthInvalidated = coreClient.token.invalidatePending();
     const task = wrapWithAuthResponse<null>(async () => {
       // Invalidate credential work immediately; session writes already in flight are drained
@@ -1105,6 +1200,12 @@ export async function createAuthrim<T extends AuthrimConfig>(
     const { profile: _profile, accessToken, csrfToken, ...requestInit } = init;
 
     if (requestProfile === "cookie") {
+      if (accessToken !== undefined) {
+        throw new AuthrimError(
+          "configuration_error",
+          "Browser accessToken cannot be used with profile='cookie'",
+        );
+      }
       return globalThis.fetch(input, {
         ...requestInit,
         headers: withCookieProfileCsrfHeaders(
@@ -1166,13 +1267,28 @@ export async function createAuthrim<T extends AuthrimConfig>(
   // Base Client
   // ==========================================================================
 
-  const oauthNamespace = await createOAuthNamespace(
-    config,
-    emitter,
-    coreClient,
-    crypto,
-    captureAuthentication,
-  );
+  const { namespace: oauthNamespace, cancelPending: cancelOAuthInteractions } =
+    await createOAuthNamespace(
+      config,
+      emitter,
+      coreClient,
+      crypto,
+      captureAuthentication,
+      (explicitId) => createOperationContext(explicitId).operationId,
+    );
+  cancelPendingOAuth = cancelOAuthInteractions;
+
+  function destroy(): void {
+    if (destroyed) return;
+    destroyed = true;
+    authGeneration++;
+    sessionManager.clearCache();
+    void coreClient.token.invalidatePending();
+    passkeyImpl.cancelConditionalUI();
+    cancelPendingOAuth("Authentication cancelled on client disposal");
+    socialImpl.destroy();
+    emailCodeImpl.destroy();
+  }
   const checkEndpoint = config.serverSession?.checkEndpoint ?? "/authrim/check";
   const cookieCheck = new AuthorizationClient(
     {
@@ -1217,8 +1333,13 @@ export async function createAuthrim<T extends AuthrimConfig>(
           : coreClient.authorization.checkBatch(permissions, options),
       ),
   };
-  const redirect: AuthrimBase["signIn"]["redirect"] = (options) =>
-    wrapWithAuthResponse(async () => {
+  const signIn = ((options?: SignInOptions) => {
+    if (options?.mode === "popup") {
+      const { mode: _mode, ...popupOptions } = options;
+      return oauthNamespace.popup.login(popupOptions);
+    }
+    const { mode: _mode, ...redirectOptions } = options ?? {};
+    return wrapWithAuthResponse(async () => {
       const assertCurrent = captureAuthentication();
       if (cookieSession) {
         const url = new URL(
@@ -1226,24 +1347,27 @@ export async function createAuthrim<T extends AuthrimConfig>(
           window.location.href,
         );
         assertSameOrigin(url.href);
-        if (options?.state !== undefined || options?.nonce !== undefined)
+        if (
+          redirectOptions.state !== undefined ||
+          redirectOptions.nonce !== undefined
+        )
           throw new AuthrimError(
             "configuration_error",
             "State and nonce are managed by the SDK/backend",
           );
         url.searchParams.set("security", config.security ?? "standard");
         const values = {
-          redirect_uri: options?.redirectUri ?? config.redirectUri,
-          scope: (options?.scopes ?? config.scopes)?.join(" "),
-          audience: options?.audience ?? config.audience,
-          prompt: options?.prompt,
-          login_hint: options?.loginHint,
-          max_age: options?.maxAge,
-          acr_values: options?.acrValues,
+          redirect_uri: redirectOptions.redirectUri ?? config.redirectUri,
+          scope: (redirectOptions.scopes ?? config.scopes)?.join(" "),
+          audience: redirectOptions.audience ?? config.audience,
+          prompt: redirectOptions.prompt,
+          login_hint: redirectOptions.loginHint,
+          max_age: redirectOptions.maxAge,
+          acr_values: redirectOptions.acrValues,
         };
         for (const [key, value] of Object.entries(values))
           if (value !== undefined) url.searchParams.set(key, String(value));
-        const resources = options?.resource ?? config.resource;
+        const resources = redirectOptions.resource ?? config.resource;
         if (resources !== undefined) {
           url.searchParams.delete("resource");
           for (const resource of [resources].flat())
@@ -1257,17 +1381,19 @@ export async function createAuthrim<T extends AuthrimConfig>(
         resolveBrowserPublicClientMode(config),
         useDPoPTokenRequests,
       );
-      const result = await oauthNamespace.buildAuthorizationUrl(options);
+      const result =
+        await oauthNamespace.buildAuthorizationUrl(redirectOptions);
       assertCurrent();
       window.location.assign(result.url);
       return null;
     });
+  }) as SignInFunction;
 
   const baseClient: AuthrimBase = {
     flow,
     authorization,
-    handleCallback: (url = window.location.href) =>
-      oauthNamespace.handleCallback(url),
+    handleCallback: (url = window.location.href, options) =>
+      oauthNamespace.handleCallback(url, options),
     passkey,
     emailCode,
     social,
@@ -1277,12 +1403,14 @@ export async function createAuthrim<T extends AuthrimConfig>(
     customerProfiles,
     devices,
     fetch: authFetch,
-    signIn: { ...createShortcuts.signIn(passkey, social), redirect },
-    signUp: createShortcuts.signUp(passkey),
+    signIn,
     signOut,
     signOutApplicationGroup,
     signOutAll,
     on,
+    profile: webSdkProfile,
+    getAuthGeneration: () => authGeneration,
+    destroy,
     setDiagnosticLogger(logger: IDiagnosticLogger | null) {
       coreClient.setDiagnosticLogger(logger);
       sessionManager.setDiagnosticLogger(logger);
@@ -1434,9 +1562,7 @@ async function readOAuthErrorResponse(response: Response): Promise<{
 function isDPoPBindingError(
   error: string,
 ): error is
-  | "dpop_nonce_required"
-  | "dpop_replay_rejected"
-  | "token_binding_failed" {
+  "dpop_nonce_required" | "dpop_replay_rejected" | "token_binding_failed" {
   return (
     error === "dpop_nonce_required" ||
     error === "dpop_replay_rejected" ||
@@ -1500,7 +1626,11 @@ async function createOAuthNamespace(
   coreClient: AuthrimClient,
   crypto: BrowserCryptoProvider,
   captureAuthentication: () => () => void,
-): Promise<OAuthNamespace> {
+  allocateOperationId: (explicit?: string) => string,
+): Promise<{
+  namespace: OAuthNamespace;
+  cancelPending: (reason?: string) => void;
+}> {
   const resolvedProfile = resolveWebSdkProfile(config);
   const browserPublicClientMode = resolveBrowserPublicClientMode(config);
   const useDPoPTokenRequests = shouldUseDPoPTokenRequests(config);
@@ -1532,7 +1662,12 @@ async function createOAuthNamespace(
   const silentAuth = new IframeSilentAuth(coreClient, captureAuthentication);
   const popupAuth = new PopupAuth(coreClient, captureAuthentication);
 
-  return {
+  const cancelPending = (reason?: string) => {
+    popupAuth.cancelPending(reason);
+    silentAuth.cancelPending(reason);
+  };
+
+  const namespace: OAuthNamespace = {
     async buildAuthorizationUrl(options = {}) {
       const assertCurrent = captureAuthentication();
       if (options.state !== undefined || options.nonce !== undefined)
@@ -1560,7 +1695,8 @@ async function createOAuthNamespace(
       };
     },
 
-    async handleCallback(url: string) {
+    async handleCallback(url: string, options?: { operationId?: string }) {
+      const opId = allocateOperationId(options?.operationId);
       try {
         const assertCurrent = captureAuthentication();
         if (resolvedProfile === "cookie") {
@@ -1586,7 +1722,9 @@ async function createOAuthNamespace(
           useDPoPTokenRequests,
         );
         assertCurrent();
-        const tokens = await coreClient.handleCallback(url);
+        const tokens = await coreClient.handleCallback(url, undefined, {
+          operationId: opId,
+        });
         assertCurrent();
         return success(tokenSetToResponse(tokens));
       } catch (error) {
@@ -1665,6 +1803,7 @@ async function createOAuthNamespace(
 
     popup: {
       async login(options) {
+        const opId = allocateOperationId(options?.operationId);
         try {
           if (resolvedProfile === "cookie") {
             throw cookieProfileTokenExchangeError();
@@ -1679,6 +1818,7 @@ async function createOAuthNamespace(
             scope: options?.scopes?.join(" "),
             width: options?.popupFeatures?.width,
             height: options?.popupFeatures?.height,
+            operationId: opId,
           });
 
           return success(tokenSetToResponse(tokens));
@@ -1706,6 +1846,7 @@ async function createOAuthNamespace(
      * Works for both Direct Auth (Passkey/EmailCode) and External IdP (Google/Apple).
      */
     async trySilentLogin(options?: TrySilentLoginOptions): Promise<never> {
+      const assertCurrent = captureAuthentication();
       const onLoginRequired = options?.onLoginRequired ?? "return";
       const returnTo = options?.returnTo ?? window.location.href;
 
@@ -1724,6 +1865,7 @@ async function createOAuthNamespace(
         prompt: "none",
         exposeState: true,
       });
+      assertCurrent();
       if (!result.state) {
         throw new Error("OAuth state was not generated");
       }
@@ -1755,6 +1897,7 @@ async function createOAuthNamespace(
      * results and regular OAuth callbacks.
      */
     async handleSilentCallback(): Promise<SilentLoginResult> {
+      const assertCurrent = captureAuthentication();
       const params = new URLSearchParams(window.location.search);
       const error = params.get("error");
       const stateParam = params.get("state");
@@ -1817,6 +1960,7 @@ async function createOAuthNamespace(
               `${window.location.origin}/callback.html`,
             exposeState: true,
           });
+          assertCurrent();
 
           // Save SilentLoginStateData for after login (lr: 'r' to return after login)
           if (loginResult.state) {
@@ -1870,7 +2014,9 @@ async function createOAuthNamespace(
             browserPublicClientMode,
             useDPoPTokenRequests,
           );
+          assertCurrent();
           await coreClient.handleCallback(window.location.href);
+          assertCurrent();
           // Clear sso_attempted flag on success
           sessionStorage.removeItem("sso_attempted");
           window.location.href = returnTo;
@@ -1893,9 +2039,9 @@ async function createOAuthNamespace(
       return { status: "error", error: "unknown_error" };
     },
   };
-}
 
-type ResolvedWebSdkProfile = Exclude<WebSdkProfile, "auto">;
+  return { namespace, cancelPending };
+}
 
 function cookieProfileTokenExchangeError(): AuthrimError {
   return new AuthrimError(
@@ -1946,7 +2092,9 @@ function withCookieProfileCsrfHeaders(
   return nextHeaders;
 }
 
-function resolveWebSdkProfile(config: AuthrimConfig): ResolvedWebSdkProfile {
+export function resolveWebSdkProfile(
+  config: Pick<AuthrimConfig, "profile" | "browserPublicClientMode"> = {},
+): ResolvedWebSdkProfile {
   if (config.profile === "auto") {
     throw new AuthrimError(
       "configuration_error",

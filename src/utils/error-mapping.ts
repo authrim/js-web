@@ -51,9 +51,8 @@ export const LEGACY_PASSKEY_ERROR_MAP = {
  */
 export function normalizePasskeyErrorCode(code: string): string {
   return (
-    LEGACY_PASSKEY_ERROR_MAP[
-      code as keyof typeof LEGACY_PASSKEY_ERROR_MAP
-    ] ?? code
+    LEGACY_PASSKEY_ERROR_MAP[code as keyof typeof LEGACY_PASSKEY_ERROR_MAP] ??
+    code
   );
 }
 
@@ -66,8 +65,7 @@ export function normalizePasskeyErrorCode(code: string): string {
 export function getAuthrimCode(code: string, defaultCode = "AR000000"): string {
   const normalizedCode = normalizePasskeyErrorCode(code);
   return (
-    ERROR_CODE_MAP[normalizedCode as keyof typeof ERROR_CODE_MAP] ||
-    defaultCode
+    ERROR_CODE_MAP[normalizedCode as keyof typeof ERROR_CODE_MAP] || defaultCode
   );
 }
 

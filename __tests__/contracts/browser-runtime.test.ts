@@ -1153,7 +1153,7 @@ describe("Web with real Core package", () => {
     const auth = await createAuthrim({ ...config, profile: "cookie" });
     expect(
       (
-        await auth.signIn.redirect({
+        await auth.signIn({
           prompt: "login",
           maxAge: 0,
           loginHint: "u@example.com",
@@ -1162,7 +1162,7 @@ describe("Web with real Core package", () => {
         })
       ).error,
     ).toBeNull();
-    await auth.signIn.redirect();
+    await auth.signIn();
     const defaults = new URL(assign.mock.calls[1][0]);
     expect(defaults.searchParams.get("redirect_uri")).toBe(config.redirectUri);
     expect(defaults.searchParams.getAll("resource")).toEqual([api]);
@@ -1620,4 +1620,141 @@ describe("Web with real Core package", () => {
       expect((await auth.authorization.get()).data).toBeNull();
     },
   );
+
+  it("rejects explicit browser accessToken in cookie profile fetch", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const auth = await createAuthrim({
+      ...config,
+      profile: "cookie",
+    });
+    const callCountBefore = fetchSpy.mock.calls.length;
+
+    await expect(
+      auth.fetch("/api/protected", {
+        accessToken: "explicit-token",
+      }),
+    ).rejects.toMatchObject({
+      code: "configuration_error",
+    });
+    expect(fetchSpy.mock.calls.length).toBe(callCountBefore);
+  });
+
+  it("isolates flow and token storage across tenantId values sharing issuer and clientId", async () => {
+    const tenantA = await createAuthrim({
+      ...config,
+      tenantId: "tenant-a",
+      storage: { storage: "sessionStorage" },
+    });
+    const tenantB = await createAuthrim({
+      ...config,
+      tenantId: "tenant-b",
+      storage: { storage: "sessionStorage" },
+    });
+
+    expect((await tenantA.flow.start()).error).toBeNull();
+    expect((await tenantB.flow.get()).data).toBeNull();
+    expect(tenantA.session.getStorageKey()).not.toBe(
+      tenantB.session.getStorageKey(),
+    );
+  });
+
+  it("propagates caller operationId and client generation onto auth:login events", async () => {
+    const auth = await createAuthrim(config);
+    const received: Array<{
+      method: string;
+      generation?: number;
+      operationId?: string;
+    }> = [];
+    auth.on("auth:login", (payload) => {
+      received.push({
+        method: payload.method,
+        generation: payload.generation,
+        operationId: payload.operationId,
+      });
+    });
+
+    expect((await auth.emailCode.send("user@example.com")).error).toBeNull();
+    expect(
+      (
+        await auth.emailCode.verify("user@example.com", "123456", {
+          operationId: "custom_op_42",
+        })
+      ).error,
+    ).toBeNull();
+
+    expect(received).toEqual([
+      {
+        method: "emailCode",
+        generation: auth.getAuthGeneration?.(),
+        operationId: "custom_op_42",
+      },
+    ]);
+  });
+
+  it("U-02: keeps operationId isolated per invocation during concurrent emailCode.verify attempts", async () => {
+    const auth = await createAuthrim(config);
+    expect((await auth.emailCode.send("a@example.com")).error).toBeNull();
+    expect((await auth.emailCode.send("b@example.com")).error).toBeNull();
+
+    let releaseVerifyA!: () => void;
+    let notifyVerifyAReached!: () => void;
+    const verifyAReached = new Promise<void>((r) => {
+      notifyVerifyAReached = r;
+    });
+    const verifyAHeld = new Promise<void>((r) => {
+      releaseVerifyA = r;
+    });
+
+    const originalFetch = globalThis.fetch;
+    let verifyCallIndex = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input, init) => {
+        if (String(input).endsWith("/email-code/verify")) {
+          verifyCallIndex += 1;
+          if (verifyCallIndex === 1) {
+            notifyVerifyAReached();
+            await verifyAHeld;
+            return originalFetch(input, init);
+          }
+          // Second concurrent verify ("B") fails verification
+          return json(
+            {
+              error: "invalid_code",
+              error_description: "Wrong OTP code",
+            },
+            400,
+          );
+        }
+        return originalFetch(input, init);
+      }),
+    );
+
+    const emittedOperationIds: Array<string | undefined> = [];
+    auth.on("auth:login", (payload) => {
+      emittedOperationIds.push(payload.operationId);
+    });
+
+    // 1. Start valid Email OTP verification A (paused in flight)
+    const verifyAPromise = auth.emailCode.verify("a@example.com", "123456", {
+      operationId: "A",
+    });
+    await verifyAReached;
+
+    // 2 & 4. Start concurrent Email OTP verification B (which fails) BEFORE A finishes!
+    const verifyBResult = await auth.emailCode.verify(
+      "b@example.com",
+      "999999",
+      {
+        operationId: "B",
+      },
+    );
+    expect(verifyBResult.error).not.toBeNull();
+
+    // 3 & 5. Release A -> A succeeds and MUST emit auth:login with operationId "A", NEVER "B"!
+    releaseVerifyA();
+    const verifyAResult = await verifyAPromise;
+    expect(verifyAResult.error).toBeNull();
+    expect(emittedOperationIds).toEqual(["A"]);
+  });
 });

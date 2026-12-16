@@ -645,5 +645,300 @@ describe("SocialAuthImpl", () => {
       // Restore fake timers for other tests
       vi.useFakeTimers();
     });
+
+    it("V-02: rejects concurrent loginWithPopup calls with interaction_in_progress without hanging promises or leaking timers, and releases lock across all exit paths", async () => {
+      const googlePopup = {
+        closed: false,
+        close: vi.fn(),
+      };
+      const githubPopup = {
+        closed: false,
+        close: vi.fn(),
+      };
+      vi.mocked(window.open)
+        .mockReturnValueOnce(googlePopup as unknown as Window)
+        .mockReturnValueOnce(null)
+        .mockReturnValueOnce(githubPopup as unknown as Window);
+
+      // 1. Start Google popup login
+      const googlePromise = social.loginWithPopup("google");
+
+      // 2. Concurrent GitHub popup attempt BEFORE Google even finishes async PKCE setup -> rejected immediately!
+      await expect(social.loginWithPopup("github")).rejects.toMatchObject({
+        code: "interaction_in_progress",
+      });
+
+      await vi.advanceTimersByTimeAsync(50);
+      expect(window.open).toHaveBeenCalledTimes(1);
+
+      // Concurrent GitHub popup attempt WHILE Google popup is open -> also rejected immediately!
+      await expect(social.loginWithPopup("github")).rejects.toMatchObject({
+        code: "interaction_in_progress",
+      });
+      expect(window.open).toHaveBeenCalledTimes(1);
+
+      // 3. Closing Google popup resolves Google's promise cleanly and clears its interval timer
+      googlePopup.closed = true;
+      await vi.advanceTimersByTimeAsync(600);
+
+      const googleResult = await googlePromise;
+      expect(googleResult.success).toBe(false);
+      expect(googleResult.error?.error).toBe("popup_closed");
+      expect(vi.getTimerCount()).toBe(0);
+
+      // 4. Popup-blocked exit path also releases the lock
+      const blockedResult = await social.loginWithPopup("github");
+      expect(blockedResult.success).toBe(false);
+      expect(blockedResult.error?.error).toBe("popup_blocked");
+      expect(vi.getTimerCount()).toBe(0);
+
+      // 5. Subsequent popup login succeeds and cleans up via clearPending()
+      const nextGithubPromise = social.loginWithPopup("github");
+      await vi.advanceTimersByTimeAsync(50);
+      expect(window.open).toHaveBeenCalledTimes(3);
+
+      await social.clearPending();
+      const cancelledResult = await nextGithubPromise;
+      expect(cancelledResult.success).toBe(false);
+      expect(cancelledResult.error?.code).toBe("invalid_state");
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("W-02: keeps interaction_in_progress lock active throughout async token exchange and state cleanup so a 2nd popup cannot start early or lose its stored state", async () => {
+      vi.useRealTimers();
+
+      let resolveGoogleExchange!: (value: { session: Session; user: User }) => void;
+      const deferredGoogleExchange = new Promise<{ session: Session; user: User }>(
+        (res) => {
+          resolveGoogleExchange = res;
+        },
+      );
+
+      mockExchangeToken
+        .mockImplementationOnce(() => deferredGoogleExchange)
+        .mockResolvedValueOnce({
+          session: { id: "sess-github", expiresAt: Date.now() + 3600000 } as Session,
+          user: { id: "user-github", email: "gh@example.com" } as User,
+        });
+
+      const googlePopup = { closed: false, close: vi.fn() };
+      const githubPopup = { closed: false, close: vi.fn() };
+      vi.mocked(window.open)
+        .mockReturnValueOnce(googlePopup as unknown as Window)
+        .mockReturnValueOnce(githubPopup as unknown as Window);
+
+      // 1. Start Google popup login
+      const googleLoginPromise = social.loginWithPopup("google");
+      await new Promise((r) => setTimeout(r, 15));
+
+      const googleState = await mockStorage.get("authrim:direct:social:state");
+      expect(googleState).toBeTruthy();
+
+      // 2. Receive Google callback -> popup window closes, token exchange starts and suspends
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: googlePopup as unknown as Window,
+          origin: "http://localhost:3000",
+          data: {
+            type: "authrim:social:callback",
+            state: googleState,
+            code: "google-auth-code",
+          },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      expect(googlePopup.close).toHaveBeenCalledTimes(1);
+      expect(mockExchangeToken).toHaveBeenCalledTimes(1);
+
+      // 3 & 4. Attempt GitHub popup login WHILE Google token exchange is still awaiting -> MUST reject with interaction_in_progress!
+      await expect(social.loginWithPopup("github")).rejects.toMatchObject({
+        code: "interaction_in_progress",
+      });
+      expect(window.open).toHaveBeenCalledTimes(1);
+
+      // 5. Complete Google token exchange
+      resolveGoogleExchange({
+        session: { id: "sess-google", expiresAt: Date.now() + 3600000 } as Session,
+        user: { id: "user-google", email: "g@example.com" } as User,
+      });
+      const googleResult = await googleLoginPromise;
+      expect(googleResult.success).toBe(true);
+      expect(googleResult.user?.id).toBe("user-google");
+      expect(await mockStorage.get("authrim:direct:social:state")).toBeNull();
+
+      // 6 & 7. Now start GitHub popup login -> its stored state is preserved and callback succeeds!
+      const githubLoginPromise = social.loginWithPopup("github");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(window.open).toHaveBeenCalledTimes(2);
+
+      const githubState = await mockStorage.get("authrim:direct:social:state");
+      expect(githubState).toBeTruthy();
+
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: githubPopup as unknown as Window,
+          origin: "http://localhost:3000",
+          data: {
+            type: "authrim:social:callback",
+            state: githubState,
+            code: "github-auth-code",
+          },
+        }),
+      );
+
+      const githubResult = await githubLoginPromise;
+      expect(githubResult.success).toBe(true);
+      expect(githubResult.user?.id).toBe("user-github");
+
+      vi.useFakeTimers();
+    });
+
+    it("X-02: ignores duplicate popup callback postMessages (same-tick, mid-exchange, and null-source) so exchangeToken runs strictly once", async () => {
+      vi.useRealTimers();
+
+      let resolveExchange!: (value: { session: Session; user: User }) => void;
+      const deferredExchange = new Promise<{ session: Session; user: User }>((res) => {
+        resolveExchange = res;
+      });
+      mockExchangeToken.mockImplementation(() => deferredExchange);
+
+      const googlePopup = { closed: false, close: vi.fn() };
+      vi.mocked(window.open).mockReturnValueOnce(googlePopup as unknown as Window);
+
+      const loginPromise = social.loginWithPopup("google");
+      await new Promise((r) => setTimeout(r, 15));
+      const state = await mockStorage.get("authrim:direct:social:state");
+
+      const makeEvent = (source: Window | null) =>
+        new MessageEvent("message", {
+          source,
+          origin: "http://localhost:3000",
+          data: {
+            type: "authrim:social:callback",
+            state,
+            code: "single-use-auth-code",
+          },
+        });
+
+      // Same-tick duplicate deliveries
+      window.dispatchEvent(makeEvent(googlePopup as unknown as Window));
+      window.dispatchEvent(makeEvent(googlePopup as unknown as Window));
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Mid-exchange duplicate deliveries (after popupWindow was closed/nulled)
+      window.dispatchEvent(makeEvent(googlePopup as unknown as Window));
+      window.dispatchEvent(makeEvent(null));
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(mockExchangeToken).toHaveBeenCalledTimes(1);
+
+      resolveExchange({
+        session: { id: "sess-1", expiresAt: Date.now() + 3600000 } as Session,
+        user: { id: "user-1", email: "u@example.com" } as User,
+      });
+      const res = await loginPromise;
+      expect(res.success).toBe(true);
+      expect(mockExchangeToken).toHaveBeenCalledTimes(1);
+
+      vi.useFakeTimers();
+    });
+
+    it("Y-04: releases popup lock and settles loginWithPopup Promise when storage.get or storage.remove throws during callback", async () => {
+      vi.useRealTimers();
+
+      const popup1 = { closed: false, close: vi.fn() };
+      const popup2 = { closed: false, close: vi.fn() };
+      vi.mocked(window.open)
+        .mockReturnValueOnce(popup1 as unknown as Window)
+        .mockReturnValueOnce(popup2 as unknown as Window);
+
+      // 1. Start popup #1
+      const firstPromise = social.loginWithPopup("google");
+      await new Promise((r) => setTimeout(r, 15));
+      const state1 = await mockStorage.get("authrim:direct:social:state");
+
+      // Simulate storage.get throwing on CODE_VERIFIER read AND storage.remove throwing during cleanup
+      const origGetImpl = vi.mocked(mockStorage.get).getMockImplementation()!;
+      const origRemoveImpl = vi.mocked(mockStorage.remove).getMockImplementation()!;
+      vi.mocked(mockStorage.get).mockImplementation(async (key: string) => {
+        if (key.includes("code_verifier")) {
+          throw new Error("Storage read failure on code_verifier");
+        }
+        return origGetImpl(key);
+      });
+      vi.mocked(mockStorage.remove).mockRejectedValue(
+        new Error("Storage remove failure"),
+      );
+
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: popup1 as unknown as Window,
+          origin: "http://localhost:3000",
+          data: {
+            type: "authrim:social:callback",
+            state: state1,
+            code: "code-1",
+          },
+        }),
+      );
+
+      // First Promise MUST settle cleanly with an error instead of hanging!
+      const failedRes = await firstPromise;
+      expect(failedRes.success).toBe(false);
+      expect(failedRes.error?.code).toBe("AR004006");
+
+      // 2. Restore storage -> next loginWithPopup MUST NOT be blocked by interaction_in_progress!
+      vi.mocked(mockStorage.get).mockImplementation(origGetImpl);
+      vi.mocked(mockStorage.remove).mockImplementation(origRemoveImpl);
+
+      const secondPromise = social.loginWithPopup("github");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(window.open).toHaveBeenCalledTimes(2);
+      const state2 = await mockStorage.get("authrim:direct:social:state");
+
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: popup2 as unknown as Window,
+          origin: "http://localhost:3000",
+          data: {
+            type: "authrim:social:callback",
+            state: state2,
+            code: "code-2",
+          },
+        }),
+      );
+
+      const secondRes = await secondPromise;
+      expect(secondRes.success).toBe(true);
+
+      vi.useFakeTimers();
+    });
+
+    it("AB-01: settles pending loginWithPopup Promise and closes popup when destroy() is called", async () => {
+      vi.useRealTimers();
+
+      const popup = {
+        closed: false,
+        close: vi.fn(function (this: { closed: boolean }) {
+          this.closed = true;
+        }),
+      };
+      vi.mocked(window.open).mockReturnValueOnce(popup as unknown as Window);
+
+      const pendingPromise = social.loginWithPopup("google");
+      await vi.waitFor(() => {
+        expect(window.open).toHaveBeenCalledTimes(1);
+      });
+
+      social.destroy();
+
+      expect(popup.close).toHaveBeenCalledTimes(1);
+      const result = await pendingPromise;
+      expect(result.success).toBe(false);
+      expect(result.error?.code).toBe("AR004006");
+      expect(result.error?.error).toBe("invalid_state");
+
+      vi.useFakeTimers();
+    });
   });
 });
