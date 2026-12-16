@@ -266,8 +266,7 @@ export interface AuthError {
  * ```
  */
 export type AuthResponse<T> =
-  | { data: T; error: null }
-  | { data: null; error: AuthError };
+  { data: T; error: null } | { data: null; error: AuthError };
 
 /**
  * Session data returned from authentication
@@ -388,8 +387,7 @@ export interface EmailCodeNamespace {
 }
 
 export interface SocialLoginPopupCallOptions
-  extends SocialLoginOptions,
-    AuthOperationCorrelationOptions {
+  extends SocialLoginOptions, AuthOperationCorrelationOptions {
   mode?: "popup";
 }
 
@@ -398,8 +396,7 @@ export interface SocialLoginRedirectCallOptions extends SocialLoginOptions {
 }
 
 export type SocialLoginCallOptions =
-  | SocialLoginPopupCallOptions
-  | SocialLoginRedirectCallOptions;
+  SocialLoginPopupCallOptions | SocialLoginRedirectCallOptions;
 
 /**
  * Social login namespace

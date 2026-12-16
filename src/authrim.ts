@@ -816,10 +816,7 @@ export async function createAuthrim<T extends AuthrimConfig>(
   // ==========================================================================
 
   const social: SocialNamespace = {
-    login: ((
-      provider: SocialProvider,
-      options?: SocialLoginCallOptions,
-    ) => {
+    login: ((provider: SocialProvider, options?: SocialLoginCallOptions) => {
       if (options?.mode === "redirect") {
         const { mode: _mode, ...redirectOpts } = options;
         return wrapWithAuthResponse(async () => {
@@ -1270,17 +1267,15 @@ export async function createAuthrim<T extends AuthrimConfig>(
   // Base Client
   // ==========================================================================
 
-  const {
-    namespace: oauthNamespace,
-    cancelPending: cancelOAuthInteractions,
-  } = await createOAuthNamespace(
-    config,
-    emitter,
-    coreClient,
-    crypto,
-    captureAuthentication,
-    (explicitId) => createOperationContext(explicitId).operationId,
-  );
+  const { namespace: oauthNamespace, cancelPending: cancelOAuthInteractions } =
+    await createOAuthNamespace(
+      config,
+      emitter,
+      coreClient,
+      crypto,
+      captureAuthentication,
+      (explicitId) => createOperationContext(explicitId).operationId,
+    );
   cancelPendingOAuth = cancelOAuthInteractions;
 
   function destroy(): void {
@@ -1386,7 +1381,8 @@ export async function createAuthrim<T extends AuthrimConfig>(
         resolveBrowserPublicClientMode(config),
         useDPoPTokenRequests,
       );
-      const result = await oauthNamespace.buildAuthorizationUrl(redirectOptions);
+      const result =
+        await oauthNamespace.buildAuthorizationUrl(redirectOptions);
       assertCurrent();
       window.location.assign(result.url);
       return null;
@@ -1566,9 +1562,7 @@ async function readOAuthErrorResponse(response: Response): Promise<{
 function isDPoPBindingError(
   error: string,
 ): error is
-  | "dpop_nonce_required"
-  | "dpop_replay_rejected"
-  | "token_binding_failed" {
+  "dpop_nonce_required" | "dpop_replay_rejected" | "token_binding_failed" {
   return (
     error === "dpop_nonce_required" ||
     error === "dpop_replay_rejected" ||

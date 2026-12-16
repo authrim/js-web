@@ -30,8 +30,7 @@ export function convertToPublicKeyCredentialRequestOptions(
       transports: cred.transports as AuthenticatorTransport[] | undefined,
     })),
     userVerification: options.userVerification as
-      | UserVerificationRequirement
-      | undefined,
+      UserVerificationRequirement | undefined,
     extensions: options.extensions,
   };
 }
@@ -59,11 +58,9 @@ export function convertToPublicKeyCredentialCreationOptions(
       transports: cred.transports as AuthenticatorTransport[] | undefined,
     })),
     authenticatorSelection: options.authenticatorSelection as
-      | AuthenticatorSelectionCriteria
-      | undefined,
+      AuthenticatorSelectionCriteria | undefined,
     attestation: options.attestation as
-      | AttestationConveyancePreference
-      | undefined,
+      AttestationConveyancePreference | undefined,
     extensions: options.extensions,
   };
 }
@@ -103,10 +100,7 @@ export function assertionResponseToJSON(
       unknown
     >,
     authenticatorAttachment: credential.authenticatorAttachment as
-      | "platform"
-      | "cross-platform"
-      | null
-      | undefined,
+      "platform" | "cross-platform" | null | undefined,
   };
 }
 
@@ -125,8 +119,7 @@ export function attestationResponseToJSON(
 ): RegistrationResponseJSON {
   const response = credential.response as AuthenticatorAttestationResponse;
   const transports = response.getTransports?.() as
-    | AuthenticatorTransportType[]
-    | undefined;
+    AuthenticatorTransportType[] | undefined;
   const credentialId = base64urlEncode(new Uint8Array(credential.rawId));
 
   return {
@@ -145,9 +138,6 @@ export function attestationResponseToJSON(
       unknown
     >,
     authenticatorAttachment: credential.authenticatorAttachment as
-      | "platform"
-      | "cross-platform"
-      | null
-      | undefined,
+      "platform" | "cross-platform" | null | undefined,
   };
 }

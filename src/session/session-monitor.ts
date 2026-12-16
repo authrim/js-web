@@ -16,10 +16,7 @@ import {
  * Session monitor event types
  */
 export type SessionMonitorEventType =
-  | "session:changed"
-  | "session:unchanged"
-  | "session:error"
-  | "session:stopped";
+  "session:changed" | "session:unchanged" | "session:error" | "session:stopped";
 
 /**
  * Reason for session monitor stopping

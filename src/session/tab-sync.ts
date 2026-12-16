@@ -11,11 +11,7 @@ import type { EventEmitter, Session } from "@authrim/core";
  * Tab sync message types
  */
 export type TabSyncMessageType =
-  | "heartbeat"
-  | "session_change"
-  | "logout"
-  | "leader_claim"
-  | "leader_release";
+  "heartbeat" | "session_change" | "logout" | "leader_claim" | "leader_release";
 
 /**
  * Tab sync message

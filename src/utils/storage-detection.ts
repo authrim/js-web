@@ -18,10 +18,7 @@ export interface StorageAvailability {
   sessionStorage: boolean;
   /** Reason if storage is limited */
   reason?:
-    | "not_available"
-    | "quota_exceeded"
-    | "private_mode"
-    | "security_error";
+    "not_available" | "quota_exceeded" | "private_mode" | "security_error";
 }
 
 /**

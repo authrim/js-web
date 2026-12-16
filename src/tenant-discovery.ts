@@ -1,7 +1,8 @@
 import { AuthrimError } from "@authrim/core";
 import { BrowserHttpClient } from "./providers/http.js";
 
-export type TenantDiscoveryMode = "email" | "tenant_code" | "tenant_slug" | "invite_token" | "app_hint";
+export type TenantDiscoveryMode =
+  "email" | "tenant_code" | "tenant_slug" | "invite_token" | "app_hint";
 
 export interface TenantDiscoveryClientOptions {
   baseUrl?: string;
@@ -33,8 +34,16 @@ export interface DiscoveredTenant {
 }
 
 export type TenantDiscoveryResult =
-  | { status: "resolved"; tenant: DiscoveredTenant; raw: Record<string, unknown> }
-  | { status: "multiple"; tenants: DiscoveredTenant[]; raw: Record<string, unknown> }
+  | {
+      status: "resolved";
+      tenant: DiscoveredTenant;
+      raw: Record<string, unknown>;
+    }
+  | {
+      status: "multiple";
+      tenants: DiscoveredTenant[];
+      raw: Record<string, unknown>;
+    }
   | {
       status: "manual_required";
       methods: string[];
@@ -71,24 +80,31 @@ export class TenantDiscoveryClient {
 
   constructor(options: TenantDiscoveryClientOptions = {}) {
     this.http = options.http ?? new BrowserHttpClient();
-    this.baseUrl = options.baseUrl ? normalizeBaseUrl(options.baseUrl) : undefined;
+    this.baseUrl = options.baseUrl
+      ? normalizeBaseUrl(options.baseUrl)
+      : undefined;
     this.endpoint = options.endpoint ?? "/api/auth/discovery";
-    this.trustedLoginOrigins = (options.trustedLoginOrigins ?? []).map(normalizeOrigin);
+    this.trustedLoginOrigins = (options.trustedLoginOrigins ?? []).map(
+      normalizeOrigin,
+    );
   }
 
   async discover(input: TenantDiscoveryInput): Promise<TenantDiscoveryResult> {
     const request = buildDiscoveryRequest(input);
     const endpoint = this.resolveEndpoint(input.currentHost);
-    const response = await this.http.fetch<RawDiscoveryResponse>(
-      endpoint,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify(request),
+    const response = await this.http.fetch<RawDiscoveryResponse>(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
       },
-    );
+      body: JSON.stringify(request),
+    });
     if (!response.ok) {
-      throw new AuthrimError("discovery_error", `Tenant discovery failed: ${response.status}`);
+      throw new AuthrimError(
+        "discovery_error",
+        `Tenant discovery failed: ${response.status}`,
+      );
     }
     return normalizeDiscoveryResponse(
       response.data,
@@ -98,9 +114,13 @@ export class TenantDiscoveryClient {
 
   private resolveEndpoint(currentHost?: string): string {
     if (/^https?:\/\//i.test(this.endpoint)) return this.endpoint;
-    const baseUrl = this.baseUrl ?? (currentHost ? normalizeBaseUrl(currentHost) : undefined);
+    const baseUrl =
+      this.baseUrl ?? (currentHost ? normalizeBaseUrl(currentHost) : undefined);
     if (!baseUrl) {
-      throw new AuthrimError("configuration_error", "Tenant discovery requires baseUrl or currentHost");
+      throw new AuthrimError(
+        "configuration_error",
+        "Tenant discovery requires baseUrl or currentHost",
+      );
     }
     return `${baseUrl}${this.endpoint.startsWith("/") ? "" : "/"}${this.endpoint}`;
   }
@@ -111,13 +131,22 @@ export function buildDiscoveryRequest(input: TenantDiscoveryInput): {
   value: string;
 } {
   if (input.email?.trim()) return { mode: "email", value: input.email.trim() };
-  if (input.domain?.trim()) return { mode: "email", value: input.domain.trim().replace(/^@/, "") };
-  if (input.tenantCode?.trim()) return { mode: "tenant_code", value: input.tenantCode.trim() };
-  if (input.tenantId?.trim()) return { mode: "tenant_slug", value: input.tenantId.trim() };
-  if (input.tenantSlug?.trim()) return { mode: "tenant_slug", value: input.tenantSlug.trim() };
-  if (input.inviteToken?.trim()) return { mode: "invite_token", value: input.inviteToken.trim() };
-  if (input.appHint?.trim()) return { mode: "app_hint", value: input.appHint.trim() };
-  throw new AuthrimError("configuration_error", "Tenant discovery input is required");
+  if (input.domain?.trim())
+    return { mode: "email", value: input.domain.trim().replace(/^@/, "") };
+  if (input.tenantCode?.trim())
+    return { mode: "tenant_code", value: input.tenantCode.trim() };
+  if (input.tenantId?.trim())
+    return { mode: "tenant_slug", value: input.tenantId.trim() };
+  if (input.tenantSlug?.trim())
+    return { mode: "tenant_slug", value: input.tenantSlug.trim() };
+  if (input.inviteToken?.trim())
+    return { mode: "invite_token", value: input.inviteToken.trim() };
+  if (input.appHint?.trim())
+    return { mode: "app_hint", value: input.appHint.trim() };
+  throw new AuthrimError(
+    "configuration_error",
+    "Tenant discovery input is required",
+  );
 }
 
 function normalizeDiscoveryResponse(
@@ -126,7 +155,11 @@ function normalizeDiscoveryResponse(
 ): TenantDiscoveryResult {
   const raw = response as Record<string, unknown>;
   if (response.result === "resolved" && response.candidate) {
-    return { status: "resolved", tenant: normalizeCandidate(response.candidate, trustedLoginOrigins), raw };
+    return {
+      status: "resolved",
+      tenant: normalizeCandidate(response.candidate, trustedLoginOrigins),
+      raw,
+    };
   }
   if (response.result === "multiple" && response.candidates) {
     return {
@@ -148,7 +181,10 @@ function normalizeDiscoveryResponse(
   if (response.result === "not_found") {
     return { status: "not_found", code: response.code ?? "not_found", raw };
   }
-  throw new AuthrimError("discovery_error", "Unexpected tenant discovery response");
+  throw new AuthrimError(
+    "discovery_error",
+    "Unexpected tenant discovery response",
+  );
 }
 
 function normalizeCandidate(
@@ -169,7 +205,10 @@ function normalizeCandidate(
 }
 
 function normalizeBaseUrl(value: string): string {
-  return (/^https?:\/\//i.test(value) ? value : `https://${value}`).replace(/\/+$/, "");
+  return (/^https?:\/\//i.test(value) ? value : `https://${value}`).replace(
+    /\/+$/,
+    "",
+  );
 }
 
 function normalizeOrigin(value: string): string {

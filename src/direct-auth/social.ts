@@ -382,7 +382,9 @@ export class SocialAuthImpl implements SocialAuth {
       url !== undefined
         ? new URL(
             url,
-            typeof window !== "undefined" ? window.location.href : "http://localhost",
+            typeof window !== "undefined"
+              ? window.location.href
+              : "http://localhost",
           ).search
         : window.location.search;
     const params = new URLSearchParams(search);
